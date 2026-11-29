@@ -101,8 +101,8 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
         setState("live");
         retryAttempt = 0;
       } catch (error) {
-        if (!(error instanceof DOMException && error.name === "AbortError")) {
-          return;
+        if (error instanceof DOMException && error.name === "AbortError") {
+          return; // cleanup or socket already handles that path
         }
 
         if (stopped || activeSocket !== socket) return;
