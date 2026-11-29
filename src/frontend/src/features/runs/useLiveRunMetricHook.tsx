@@ -124,7 +124,6 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       socket = currentSocket;
 
       currentSocket.onopen = () => {
-        retryAttempt = 0;
         recoveryController = new AbortController();
         void recover(currentSocket);
       };
