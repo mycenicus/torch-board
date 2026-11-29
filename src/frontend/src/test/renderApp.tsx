@@ -12,9 +12,11 @@ export function renderApp(initialEntry = "/") {
     history: createMemoryHistory({ initialEntries: [initialEntry] }),
   });
 
-  return render(
+  const rendered = render(
     <QueryClientProvider client={queryClient}>
       <RouterProvider router={router} />
     </QueryClientProvider>,
   );
+
+  return { ...rendered, queryClient };
 }
