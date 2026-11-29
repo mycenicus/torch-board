@@ -1,6 +1,10 @@
-import { screen } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { parseUUID4 } from "../../api/client";
+import type { MetricFloat } from "../../api/runs";
+import * as runsApi from "../../api/runs";
+import { MockWebSocket } from "../../test/MockWebSocket";
 import { jsonResponse } from "../../test/mockResponse";
 import { renderApp } from "../../test/renderApp";
 
@@ -21,15 +25,33 @@ const run = {
   finished_at: "2026-11-23T12:05:00Z",
 };
 
-function stubRunFetch(metricsResponse: Response = jsonResponse([])) {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => {
+    resolve = resolvePromise;
+  });
+  return { promise, resolve };
+}
+
+function stubRunFetch(metricsResponse: Response = jsonResponse([]), runResponse = run) {
   const fetchMock = vi.fn((input: RequestInfo | URL) => {
     const path = String(input);
     if (path.endsWith("/metrics")) return Promise.resolve(metricsResponse);
-    return Promise.resolve(jsonResponse(run));
+    return Promise.resolve(jsonResponse(runResponse));
   });
   vi.stubGlobal("fetch", fetchMock);
   return fetchMock;
 }
+
+beforeEach(() => {
+  MockWebSocket.instances = [];
+  vi.stubGlobal("WebSocket", MockWebSocket);
+  vi.spyOn(runsApi, "getRunMetricsAfter").mockResolvedValue([]);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 describe("run detail route", () => {
   it("opens a run from the experiment run list", async () => {
@@ -74,6 +96,69 @@ describe("run detail route", () => {
     expect(screen.getByLabelText("accuracy chart")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(`/api/v1/runs/${runId}`, expect.anything());
     expect(fetchMock).toHaveBeenCalledWith(`/api/v1/runs/${runId}/metrics`, expect.anything());
+  });
+
+  it.each(["pending", "running"] as const)("shows live connection status for a %s run", async (status) => {
+    stubRunFetch(jsonResponse([]), { ...run, status });
+
+    renderApp(`/runs/${runId}`);
+
+    expect(await screen.findByRole("heading", { name: "baseline run" })).toBeInTheDocument();
+    expect(screen.getByText("Live updates: connecting")).toBeInTheDocument();
+    expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it.each(["completed", "failed"] as const)("hides live connection status for a %s run", async (status) => {
+    stubRunFetch(jsonResponse([]), { ...run, status });
+
+    renderApp(`/runs/${runId}`);
+
+    expect(await screen.findByRole("heading", { name: "baseline run" })).toBeInTheDocument();
+    expect(screen.queryByText(/^Live updates:/)).not.toBeInTheDocument();
+    expect(MockWebSocket.instances).toHaveLength(0);
+  });
+
+  it("preserves a live metric when a delayed historical snapshot completes", async () => {
+    const snapshotResponse = deferred<Response>();
+    const liveRun = { ...run, status: "running" };
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const path = String(input);
+      if (path.endsWith(`/runs/${runId}/metrics`)) return snapshotResponse.promise;
+      if (path.endsWith(`/runs/${runId}`)) return Promise.resolve(jsonResponse(liveRun));
+      return Promise.resolve(jsonResponse([]));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { queryClient } = renderApp(`/runs/${runId}`);
+    const cacheKey = ["runs", runId, "metrics"] as const;
+    const incomingMetric: MetricFloat = {
+      id: 44,
+      run_id: parseUUID4(runId),
+      name: "loss",
+      value: 0.125,
+      step: 44,
+      recorded_at: run.created_at,
+    };
+
+    expect(await screen.findByRole("heading", { name: "baseline run" })).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+
+    const socket = MockWebSocket.instances[0];
+    act(() => socket.open());
+    expect(await screen.findByText("Live updates: live")).toBeInTheDocument();
+    act(() => {
+      socket.sendMessage(JSON.stringify({ type: "metric_update", run_id: runId, metric: incomingMetric }));
+    });
+
+    expect(queryClient.getQueryData(cacheKey)).toEqual([incomingMetric]);
+
+    await act(async () => {
+      snapshotResponse.resolve(jsonResponse([]));
+      await snapshotResponse.promise;
+    });
+
+    await waitFor(() => expect(queryClient.getQueryData(cacheKey)).toEqual([incomingMetric]));
+    expect(await screen.findByLabelText("loss chart")).toBeInTheDocument();
   });
 
   it("shows an empty state when the run has no metrics", async () => {
