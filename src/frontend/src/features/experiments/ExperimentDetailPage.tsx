@@ -67,102 +67,102 @@ export function ExperimentDetailPage() {
   return (
     <>
       <section aria-labelledby="experiment-title">
-      <nav aria-label="Breadcrumb" className="breadcrumbs">
-        <Link to="/">Experiments</Link>
-        <span aria-hidden="true">/</span>
-        <span aria-current="page">{experiment.name}</span>
-      </nav>
+        <nav aria-label="Breadcrumb" className="breadcrumbs">
+          <Link to="/">Experiments</Link>
+          <span aria-hidden="true">/</span>
+          <span aria-current="page">{experiment.name}</span>
+        </nav>
 
-      <div className="page-heading">
-        <div>
-          <h1 id="experiment-title">{experiment.name}</h1>
-          <p className="muted">{experiment.description || "No description"}</p>
-        </div>
-      </div>
-
-      <dl className="experiment-metadata">
-        <div>
-          <dt>Experiment ID</dt>
-          <dd>{experiment.id}</dd>
-        </div>
-        <div>
-          <dt>Created</dt>
-          <dd>
-            <time dateTime={experiment.created_at}>{formatDate(experiment.created_at)}</time>
-          </dd>
-        </div>
-      </dl>
-
-      <section aria-labelledby="runs-title" className="runs-section">
         <div className="page-heading">
           <div>
-            <h2 id="runs-title">Runs</h2>
-            <Link params={{ experimentId }} to="/experiments/$experimentId/compare">
-              Compare runs
-            </Link>
-            <p className="muted">Training runs associated with this experiment.</p>
+            <h1 id="experiment-title">{experiment.name}</h1>
+            <p className="muted">{experiment.description || "No description"}</p>
           </div>
         </div>
 
-        {runsQuery.isPending ? <p aria-live="polite">Loading runs…</p> : null}
-
-        {runsQuery.isError ? (
-          <div className="state-panel">
-            <p role="alert">
-              {runsQuery.error instanceof ApiError
-                ? `The runs request failed (HTTP ${runsQuery.error.status}).`
-                : "Could not load runs. Check that the backend is running."}
-            </p>
-            <button className="button" onClick={() => void runsQuery.refetch()} type="button">
-              Try again
-            </button>
+        <dl className="experiment-metadata">
+          <div>
+            <dt>Experiment ID</dt>
+            <dd>{experiment.id}</dd>
           </div>
-        ) : null}
-
-        {runsQuery.data?.length === 0 ? (
-          <div className="state-panel">
-            <h3>No runs yet</h3>
-            <p className="muted">Runs created for this experiment will appear here.</p>
+          <div>
+            <dt>Created</dt>
+            <dd>
+              <time dateTime={experiment.created_at}>{formatDate(experiment.created_at)}</time>
+            </dd>
           </div>
-        ) : null}
+        </dl>
 
-        {runsQuery.data && runsQuery.data.length > 0 ? (
-          <div className="run-table-container">
-            <table className="run-table" aria-label={`Runs for ${experiment.name}`}>
-              <thead>
-                <tr>
-                  <th scope="col">Run</th>
-                  <th scope="col">Model</th>
-                  <th scope="col">Status</th>
-                  <th scope="col">Created</th>
-                  <th scope="col">Started</th>
-                  <th scope="col">Finished</th>
-                </tr>
-              </thead>
-              <tbody>
-                {runsQuery.data.map((run) => (
-                  <tr key={run.id}>
-                    <th scope="row">
-                      <Link to="/runs/$runId" params={{ runId: run.id }}>
-                        {run.name}
-                      </Link>
-                    </th>
-                    <td>{run.model_name}</td>
-                    <td>
-                      <span className={`status-badge status-${run.status}`}>{run.status}</span>
-                    </td>
-                    <td>
-                      <time dateTime={run.created_at}>{formatDate(run.created_at)}</time>
-                    </td>
-                    <td>{run.started_at ? formatDate(run.started_at) : "Not started"}</td>
-                    <td>{run.finished_at ? formatDate(run.finished_at) : "—"}</td>
+        <section aria-labelledby="runs-title" className="runs-section">
+          <div className="page-heading">
+            <div>
+              <h2 id="runs-title">Runs</h2>
+              <Link params={{ experimentId }} to="/experiments/$experimentId/compare">
+                Compare runs
+              </Link>
+              <p className="muted">Training runs associated with this experiment.</p>
+            </div>
+          </div>
+
+          {runsQuery.isPending ? <p aria-live="polite">Loading runs…</p> : null}
+
+          {runsQuery.isError ? (
+            <div className="state-panel">
+              <p role="alert">
+                {runsQuery.error instanceof ApiError
+                  ? `The runs request failed (HTTP ${runsQuery.error.status}).`
+                  : "Could not load runs. Check that the backend is running."}
+              </p>
+              <button className="button" onClick={() => void runsQuery.refetch()} type="button">
+                Try again
+              </button>
+            </div>
+          ) : null}
+
+          {runsQuery.data?.length === 0 ? (
+            <div className="state-panel">
+              <h3>No runs yet</h3>
+              <p className="muted">Runs created for this experiment will appear here.</p>
+            </div>
+          ) : null}
+
+          {runsQuery.data && runsQuery.data.length > 0 ? (
+            <div className="run-table-container">
+              <table className="run-table" aria-label={`Runs for ${experiment.name}`}>
+                <thead>
+                  <tr>
+                    <th scope="col">Run</th>
+                    <th scope="col">Model</th>
+                    <th scope="col">Status</th>
+                    <th scope="col">Created</th>
+                    <th scope="col">Started</th>
+                    <th scope="col">Finished</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : null}
-      </section>
+                </thead>
+                <tbody>
+                  {runsQuery.data.map((run) => (
+                    <tr key={run.id}>
+                      <th scope="row">
+                        <Link to="/runs/$runId" params={{ runId: run.id }}>
+                          {run.name}
+                        </Link>
+                      </th>
+                      <td>{run.model_name}</td>
+                      <td>
+                        <span className={`status-badge status-${run.status}`}>{run.status}</span>
+                      </td>
+                      <td>
+                        <time dateTime={run.created_at}>{formatDate(run.created_at)}</time>
+                      </td>
+                      <td>{run.started_at ? formatDate(run.started_at) : "Not started"}</td>
+                      <td>{run.finished_at ? formatDate(run.finished_at) : "—"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : null}
+        </section>
       </section>
       <Outlet />
     </>

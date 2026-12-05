@@ -4,12 +4,12 @@ import { useState } from "react";
 import { ApiError, parseUUID4 } from "../../api/client";
 import { getExperiment, getRuns } from "../../api/experiments";
 import { getRunMetrics } from "../../api/runs";
-import { ComparisonChart } from "../runs/ComparsionChart";
-import { getComparisonMetricNames, type RunMetricHistory } from "../runs/comparsionChartData";
+import { ComparisonChart } from "../runs/ComparisonChart";
+import { getComparisonMetricNames, type RunMetricHistory } from "../runs/comparisonChartData";
 
 const MAX_SELECTED_RUNS = 6;
 
-export function RunComparsionPage() {
+export function RunComparisonPage() {
   const { experimentId } = useParams({ from: "/experiments/$experimentId/compare" });
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
