@@ -314,3 +314,34 @@ a:focus-visible {
   width: 100%;
   min-height: 260px;
 }
+
+.comparison-run-list {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 24px;
+  padding: 16px;
+  background: #fff;
+  border: 1px solid #e2e7ee;
+  border-radius: 10px;
+}
+
+.comparison-run-list legend {
+  padding: 0 6px;
+  font-weight: 600;
+}
+
+.comparison-run-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: 6px;
+}
+
+.comparison-run-option:hover {
+  background: #f5f7fa;
+}
+
+.comparison-run-option > span:first-of-type {
+  flex: 1;
+}
