@@ -51,6 +51,14 @@ def send_event(
     )
 
 
+def mark_run_failed(run_id: str, sequence: int) -> None:
+    """Best-effort terminal status; this must not hide the streaming failure."""
+    try:
+        send_event(run_id, sequence, "run.status", {"status": "failed"})
+    except Exception as error:
+        print(f"Could not report failed run status: {error}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Stream noisy demo training loss.")
     parser.add_argument("--steps", type=int, default=100)
@@ -81,7 +89,7 @@ def main() -> None:
     rng = np.random.default_rng(args.seed)
 
     try:
-        for step in range(200):
+        for step in range(args.steps):
             trend = 2.0 * np.exp(-step / 28) + 0.12
             noise = rng.normal(loc=0.0, scale=0.025)
             loss = max(0.0, float(trend + noise))
@@ -100,8 +108,11 @@ def main() -> None:
 
         send_event(run_id, args.steps + 1, "run.status", {"status": "completed"})
     except KeyboardInterrupt:
-        send_event(run_id, args.steps + 1, "run.status", {"status": "failed"})
+        mark_run_failed(run_id, args.steps + 1)
         print("\nDemo stopped; run marked failed.")
+    except Exception:
+        mark_run_failed(run_id, args.steps + 1)
+        raise
 
 
 if __name__ == "__main__":
