@@ -51,12 +51,14 @@ def send_event(
     )
 
 
-def mark_run_failed(run_id: str, sequence: int) -> None:
+def mark_run_failed(run_id: str, sequence: int) -> bool:
     """Best-effort terminal status; this must not hide the streaming failure."""
     try:
         send_event(run_id, sequence, "run.status", {"status": "failed"})
-    except Exception as error:
+    except Exception as error:  # noqa: BLE001 - preserve the original stream failure
         print(f"Could not report failed run status: {error}")
+        return False
+    return True
 
 
 def main() -> None:
@@ -108,8 +110,10 @@ def main() -> None:
 
         send_event(run_id, args.steps + 1, "run.status", {"status": "completed"})
     except KeyboardInterrupt:
-        mark_run_failed(run_id, args.steps + 1)
-        print("\nDemo stopped; run marked failed.")
+        if mark_run_failed(run_id, args.steps + 1):
+            print("\nDemo stopped; run marked failed.")
+        else:
+            print("\nDemo stopped; failed status could not be reported.")
     except Exception:
         mark_run_failed(run_id, args.steps + 1)
         raise
