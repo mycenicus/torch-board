@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import { Link, useParams } from "@tanstack/react-router";
+import { Link, Outlet, useParams } from "@tanstack/react-router";
 import { ApiError } from "../../api/client";
 import { getExperiment, getRuns } from "../../api/experiments";
 
@@ -65,7 +65,8 @@ export function ExperimentDetailPage() {
   const experiment = experimentQuery.data;
 
   return (
-    <section aria-labelledby="experiment-title">
+    <>
+      <section aria-labelledby="experiment-title">
       <nav aria-label="Breadcrumb" className="breadcrumbs">
         <Link to="/">Experiments</Link>
         <span aria-hidden="true">/</span>
@@ -96,6 +97,9 @@ export function ExperimentDetailPage() {
         <div className="page-heading">
           <div>
             <h2 id="runs-title">Runs</h2>
+            <Link params={{ experimentId }} to="/experiments/$experimentId/compare">
+              Compare runs
+            </Link>
             <p className="muted">Training runs associated with this experiment.</p>
           </div>
         </div>
@@ -159,6 +163,8 @@ export function ExperimentDetailPage() {
           </div>
         ) : null}
       </section>
-    </section>
+      </section>
+      <Outlet />
+    </>
   );
 }
