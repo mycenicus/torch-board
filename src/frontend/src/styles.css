@@ -345,3 +345,12 @@ a:focus-visible {
 .comparison-run-option > span:first-of-type {
   flex: 1;
 }
+
+.refresh-warning ul {
+  margin: 8px 0 0;
+  padding-left: 20px;
+}
+
+.refresh-warning li + li {
+  margin-top: 4px;
+}
