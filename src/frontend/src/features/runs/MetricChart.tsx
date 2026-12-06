@@ -5,6 +5,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
 import type { MetricFloat } from "../../api/runs";
+import { downsampleChartData } from "./chartData";
 import { toMetricChartData } from "./metricChartData";
 
 interface MetricChartProps {
@@ -18,12 +19,13 @@ const CHART_HEIGHT = 260;
 export function MetricChart({ metricName, metrics }: MetricChartProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<uPlot | null>(null);
-  const data = useMemo(() => toMetricChartData(metrics, metricName), [metrics, metricName]);
-  const dataRef = useRef(data); // for resize callback without recreating the whole chart
+  const fullData = useMemo(() => toMetricChartData(metrics, metricName), [metrics, metricName]);
+  const chartData = useMemo(() => downsampleChartData(fullData), [fullData]);
+  const dataRef = useRef(chartData); // for resize callback without recreating the whole chart
 
   useEffect(() => {
-    dataRef.current = data;
-  }, [data]);
+    dataRef.current = chartData;
+  }, [chartData]);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -69,8 +71,8 @@ export function MetricChart({ metricName, metrics }: MetricChartProps) {
   }, [metricName]);
 
   useEffect(() => {
-    chartRef.current?.setData(data);
-  }, [data]);
+    chartRef.current?.setData(chartData);
+  }, [chartData]);
 
   return <div aria-label={`${metricName} chart`} className="metric-chart" ref={rootRef} />;
 }

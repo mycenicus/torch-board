@@ -6,6 +6,12 @@ import { mergeMetricBatches } from "./metricCache";
 
 type LiveState = "connecting" | "recovering" | "live" | "reconnecting";
 
+export const LIVE_METRIC_BATCH_MS = 100;
+
+function isDocumentHidden(): boolean {
+  return document.visibilityState === "hidden";
+}
+
 interface MetricUpdate {
   type: "metric_update";
   run_id: string;
@@ -59,6 +65,8 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
     let recoveryController: AbortController | undefined;
     let recovering = false;
     let buffered: MetricFloat[] = [];
+    let pendingLive: MetricFloat[] = [];
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
     const cached = queryClient.getQueryData<MetricFloat[]>(queryKey) ?? [];
     let cursor = cached.reduce((maxId, metric) => Math.max(maxId, metric.id), 0);
@@ -72,18 +80,52 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       cursor = batch.reduce((highestId, metric) => Math.max(highestId, metric.id), cursor);
     }
 
-    function merge(metric: MetricFloat) {
-      mergeBatch([metric]);
+    function clearPendingLive() {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+
+      pendingLive = [];
+    }
+
+    function flushPendingLive() {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+
+      if (pendingLive.length === 0) return;
+
+      const batch = pendingLive;
+      pendingLive = [];
+      mergeBatch(batch);
+    }
+
+    function queueLiveMetric(metric: MetricFloat) {
+      pendingLive.push(metric);
+
+      if (!flushTimer) {
+        flushTimer = setTimeout(flushPendingLive, LIVE_METRIC_BATCH_MS);
+      }
+    }
+
+    function abortRecovery() {
+      recoveryController?.abort();
+      recoveryController = undefined;
+      recovering = false;
+      buffered = [];
     }
 
     async function recover(activeSocket: WebSocket) {
       if (!run_id) return;
+      if (recovering || stopped || activeSocket !== socket || isDocumentHidden()) return;
 
       recovering = true;
       setState("recovering");
 
       try {
-        while (!stopped) {
+        while (!stopped && activeSocket === socket && !isDocumentHidden()) {
           const page = await getRunMetricsAfter(run_id, cursor, recoveryController?.signal);
 
           if (page.length === 0) break;
@@ -92,6 +134,8 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
 
           if (page.length < LIVE_METRIC_PAGE_SIZE) break;
         }
+
+        if (stopped || activeSocket !== socket || isDocumentHidden()) return;
 
         const bufferedBatch = buffered.toSorted((a, b) => a.id - b.id);
         buffered = [];
@@ -102,7 +146,7 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
         retryAttempt = 0;
       } catch (error) {
         if (error instanceof DOMException && error.name === "AbortError") {
-          return; // cleanup or socket already handles that path
+          return; // cleanup, hidden tab, or socket replacement owns this path
         }
 
         if (stopped || activeSocket !== socket) return;
@@ -115,6 +159,7 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
     function connect() {
       if (stopped) return;
       if (!run_id) return;
+      if (isDocumentHidden()) return;
 
       setState(retryAttempt === 0 ? "connecting" : "reconnecting");
 
@@ -124,6 +169,8 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       socket = currentSocket;
 
       currentSocket.onopen = () => {
+        if (stopped || currentSocket !== socket || isDocumentHidden()) return;
+
         recoveryController = new AbortController();
         void recover(currentSocket);
       };
@@ -132,21 +179,24 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
         if (socket !== currentSocket || currentSocket.readyState !== WebSocket.OPEN || typeof event.data !== "string")
           return;
 
+        if (isDocumentHidden()) return;
+
         const metric = parseMetricUpdate(event.data, run_id);
         if (!metric) return;
 
         if (recovering) buffered.push(metric);
-        else merge(metric);
+        else queueLiveMetric(metric);
       };
 
       currentSocket.onerror = () => currentSocket.close();
 
       currentSocket.onclose = () => {
-        recoveryController?.abort();
-        recovering = false;
-        buffered = [];
+        if (currentSocket !== socket) return;
 
-        if (stopped) return;
+        abortRecovery();
+        clearPendingLive();
+
+        if (stopped || isDocumentHidden()) return;
 
         // exponential backoff
         const delay = Math.min(1000 * 2 ** retryAttempt, 30_000);
@@ -155,13 +205,42 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       };
     }
 
+    function handleVisibilityChange() {
+      if (isDocumentHidden()) {
+        clearPendingLive();
+
+        if (retryTimer) {
+          clearTimeout(retryTimer);
+          retryTimer = undefined;
+        }
+
+        abortRecovery();
+        return;
+      }
+
+      const currentSocket = socket;
+
+      if (currentSocket?.readyState === WebSocket.OPEN) {
+        if (!recovering) {
+          recoveryController = new AbortController();
+          void recover(currentSocket);
+        }
+      } else if (!currentSocket || currentSocket.readyState === WebSocket.CLOSED) {
+        connect();
+      }
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
     connect();
 
     return () => {
       stopped = true;
-      recoveryController?.abort();
+      abortRecovery();
+      clearPendingLive();
       if (retryTimer) clearTimeout(retryTimer);
       socket?.close();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
   }, [enabled, queryClient, run_id]);
 
