@@ -7,6 +7,20 @@ import { getRunMetrics } from "../../api/runs";
 import { ComparisonChart } from "../runs/ComparisonChart";
 import { getComparisonMetricNames, type RunMetricHistory } from "../runs/comparisonChartData";
 
+function formatRunNames(runs: Array<{ name: string }>): string {
+  return runs.map(({ name }) => `"${name}"`).join(", ");
+}
+
+function getFailureHeading(hasMissingMetrics: boolean, hasCharts: boolean): string {
+  if (!hasMissingMetrics) return "Could not refresh selected run metrics";
+
+  return hasCharts ? "Partial comparison" : "Selected run metrics unavailable";
+}
+
+function describeMetricsError(error: unknown): string {
+  return error instanceof ApiError ? `request failed (HTTP ${error.status})` : "could not reach the API";
+}
+
 const MAX_SELECTED_RUNS = 6;
 
 export function RunComparisonPage() {
@@ -67,8 +81,15 @@ export function RunComparisonPage() {
     return result?.data ? [{ run, metrics: result.data }] : [];
   });
   const metricNames = getComparisonMetricNames(histories);
-  const selectedMetricsFailed = metricsQueries.some((query) => query.isError);
-  const selectedMetricsPending = metricsQueries.some((query) => query.isPending);
+  const hasCharts = metricNames.length > 0;
+
+  const metricsQueryFailures = selectedRuns.flatMap((run, index) => {
+    const query = metricsQueries[index];
+    return query?.isError ? [{ run, query }] : [];
+  });
+  const metricsQueryMissing = metricsQueryFailures.filter(({ query }) => query.data === undefined);
+  const pendingRuns = selectedRuns.filter((_, index) => metricsQueries[index]?.isPending);
+  const failureHeading = getFailureHeading(metricsQueryMissing.length > 0, hasCharts);
 
   function toggleRun(runId: string, checked: boolean) {
     setSelectedIds((current) => {
@@ -134,41 +155,73 @@ export function RunComparisonPage() {
         </p>
       ) : null}
 
-      {selectedMetricsPending ? <p aria-live="polite">Loading selected run metrics…</p> : null}
+      {pendingRuns.length > 0 ? (
+        <p aria-live="polite">
+          Loading metrics for {formatRunNames(pendingRuns)}…{" "}
+          {hasCharts ? `Charts currently include ${histories.length} of ${selectedRuns.length} selected runs.` : null}
+        </p>
+      ) : null}
 
-      {selectedMetricsFailed ? (
-        <div className="state-panel">
-          <p role="alert">Could not load metrics for one or more selected runs.</p>
-          {metricsQueries.map((query, index) =>
-            query.isError ? (
-              <button
-                className="text-button"
-                key={selectedRuns[index].id}
-                onClick={() => void query.refetch()}
-                type="button"
-              >
-                Retry {selectedRuns[index].name}
-              </button>
-            ) : null,
-          )}
+      {metricsQueryFailures.length > 0 ? (
+        <div className="refresh-warning" role={metricsQueryMissing.length > 0 ? "alert" : "status"}>
+          <h2>{failureHeading}</h2>
+          <p>
+            {metricsQueryMissing.length > 0 ? (
+              <>
+                {hasCharts
+                  ? `The charts below include ${histories.length} of ${selectedRuns.length} selected runs. `
+                  : "No charts can be shown yet. "}
+                Metrics for {formatRunNames(metricsQueryMissing.map(({ run }) => run))} could not be loaded.
+              </>
+            ) : (
+              <>
+                Charts use the last successfully loaded metrics for{" "}
+                {formatRunNames(metricsQueryFailures.map(({ run }) => run))}.
+              </>
+            )}
+          </p>
+          <ul>
+            {metricsQueryFailures.map(({ run, query }) => (
+              <li key={run.id}>
+                <span>
+                  {run.name}:{" "}
+                  {query.data === undefined
+                    ? describeMetricsError(query.error)
+                    : `could not refresh (${describeMetricsError(query.error)}); using last loaded data`}
+                </span>{" "}
+                <button className="text-button" onClick={() => void query.refetch()} type="button">
+                  Retry {run.name}
+                </button>
+              </li>
+            ))}
+          </ul>
         </div>
       ) : null}
 
-      {selectedIds.length > 0 && !selectedMetricsPending && !selectedMetricsFailed && histories.length > 0 ? (
-        metricNames.length === 0 ? (
-          <div className="state-panel">
-            <h2>No metrics recorded for these runs</h2>
-          </div>
-        ) : (
-          <div className="metric-chart-grid">
-            {metricNames.map((metricName) => (
-              <article className="metric-card" key={metricName}>
-                <h2>{metricName}</h2>
-                <ComparisonChart histories={histories} metricName={metricName} />
-              </article>
-            ))}
-          </div>
-        )
+      {hasCharts ? (
+        <div className="metric-chart-grid">
+          {metricNames.map((metricName) => (
+            <article className="metric-card" key={metricName}>
+              <h2>{metricName}</h2>
+              <ComparisonChart histories={histories} metricName={metricName} />
+            </article>
+          ))}
+        </div>
+      ) : null}
+
+      {histories.length > 0 && pendingRuns.length === 0 && metricNames.length === 0 ? (
+        <div className="state-panel">
+          <h2>
+            {metricsQueryMissing.length > 0
+              ? "No metrics recorded for the runs that loaded"
+              : "No metrics recorded for these runs"}
+          </h2>
+          <p className="muted">
+            {metricsQueryMissing.length > 0
+              ? "Metrics for the remaining selected runs could not be loaded."
+              : "Metrics will appear after the runs report them."}
+          </p>
+        </div>
       ) : null}
     </section>
   );
