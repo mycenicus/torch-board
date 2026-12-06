@@ -176,7 +176,7 @@ export function RunComparisonPage() {
             ) : (
               <>
                 Charts use the last successfully loaded metrics for{" "}
-                {formatRunNames(metricsQueryFailures.map(({ run }) => run))}.
+                {formatRunNames(metricsQueryFailures.map(({ run }) => run))}, which may be stale.
               </>
             )}
           </p>
@@ -187,7 +187,7 @@ export function RunComparisonPage() {
                   {run.name}:{" "}
                   {query.data === undefined
                     ? describeMetricsError(query.error)
-                    : `could not refresh (${describeMetricsError(query.error)}); using last loaded data`}
+                    : `could not refresh (${describeMetricsError(query.error)}); using last loaded data, which may be stale`}
                 </span>{" "}
                 <button className="text-button" onClick={() => void query.refetch()} type="button">
                   Retry {run.name}

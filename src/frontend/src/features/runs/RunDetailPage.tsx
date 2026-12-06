@@ -12,18 +12,30 @@ function formatDate(value: string | null): string {
   return Number.isNaN(timestamp) ? "Date unavailable" : new Date(timestamp).toLocaleString();
 }
 
+function apiErrorSuffix(error: unknown): string {
+  return error instanceof ApiError ? ` (HTTP ${error.status})` : "";
+}
+
 export function RunDetailPage() {
   const { runId } = useParams({ from: "/runs/$runId" });
 
   const runQuery = useQuery({
     queryKey: ["runs", runId],
     queryFn: ({ signal }) => getRun(parseUUID4(runId), signal),
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      return status === "pending" || status === "running" ? 5_000 : false;
+    },
+    refetchIntervalInBackground: false,
   });
 
   const metricsQuery = useQuery({
     queryKey: ["runs", runId, "metrics"],
     queryFn: ({ signal }) => getRunMetrics(parseUUID4(runId), signal),
-    enabled: runQuery.isSuccess,
+    // Keep loading metrics from cached run data even when a background run
+    // refetch failed. The warning above the heading explains that the data may
+    // be stale.
+    enabled: Boolean(runQuery.data),
     structuralSharing: preserveMetricCache,
   });
 
@@ -39,7 +51,7 @@ export function RunDetailPage() {
     );
   }
 
-  if (runQuery.isError || !run) {
+  if (!run) {
     const status = runQuery.error instanceof ApiError ? runQuery.error.status : undefined;
 
     return (
@@ -85,6 +97,16 @@ export function RunDetailPage() {
         <span className={`status-badge status-${run.status}`}>{run.status}</span>
       </div>
 
+      {runQuery.isError ? (
+        <p className="refresh-warning" role="status">
+          Could not refresh run details{apiErrorSuffix(runQuery.error)}. Showing the last loaded data, which may be
+          stale.{" "}
+          <button className="text-button" onClick={() => void runQuery.refetch()} type="button">
+            Retry
+          </button>
+        </p>
+      ) : null}
+
       <dl className="experiment-metadata">
         <div>
           <dt>Run ID</dt>
@@ -110,14 +132,18 @@ export function RunDetailPage() {
         {metricsQuery.isPending ? <p aria-live="polite">Loading metrics...</p> : null}
 
         {metricsQuery.isError ? (
-          <div className="state-panel">
-            <p role="alert">
-              {metricsQuery.error instanceof ApiError
-                ? `The metrics request failed (HTTP ${metricsQuery.error.status})`
-                : "Could not load metrics. Check that backend is running"}
+          <div className={metricsQuery.data ? "refresh-warning" : "state-panel"}>
+            <p role={metricsQuery.data ? "status" : "alert"}>
+              {metricsQuery.data
+                ? `Could not refresh metrics${apiErrorSuffix(metricsQuery.error)}. Showing the last loaded data, which may be stale.`
+                : `Could not load metrics${apiErrorSuffix(metricsQuery.error)}. Check that the backend is running.`}
             </p>
-            <button className="button" onClick={() => void metricsQuery.refetch()} type="button">
-              Try again
+            <button
+              className={metricsQuery.data ? "text-button" : "button"}
+              onClick={() => void metricsQuery.refetch()}
+              type="button"
+            >
+              Retry
             </button>
           </div>
         ) : null}

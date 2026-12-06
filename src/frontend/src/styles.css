@@ -48,8 +48,8 @@ a {
 }
 
 .page-content {
-  width: min(100% - 40px, 960px);
-  margin: 40px auto;
+  width: min(calc(100% - 2rem), 960px);
+  margin: 2rem auto;
 }
 
 .page-heading {
@@ -277,20 +277,6 @@ a:focus-visible {
   background: #fef3f2;
 }
 
-@media (max-width: 640px) {
-  .app-header {
-    padding-inline: 20px;
-  }
-
-  .experiment-card {
-    flex-direction: column;
-  }
-
-  .experiment-card time {
-    white-space: normal;
-  }
-}
-
 .metric-chart-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 28rem), 1fr));
@@ -353,4 +339,54 @@ a:focus-visible {
 
 .refresh-warning li + li {
   margin-top: 4px;
+}
+
+@media (max-width: 640px) {
+  .app-header {
+    min-height: 56px;
+    padding-inline: 12px;
+  }
+
+  .page-content {
+    width: calc(100% - 1.5rem);
+    margin-block: 1.25rem;
+  }
+
+  .page-heading {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .experiment-card {
+    flex-direction: column;
+  }
+
+  .experiment-card time {
+    white-space: normal;
+  }
+
+  .experiment-metadata {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    padding: 16px;
+  }
+
+  .experiment-metadata dd {
+    overflow-wrap: anywhere;
+  }
+
+  .run-table th,
+  .run-table td {
+    padding: 10px 12px;
+  }
+
+  .metric-chart-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .metric-card {
+    padding: 12px;
+  }
 }

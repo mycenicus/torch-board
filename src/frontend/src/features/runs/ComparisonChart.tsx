@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
-import { type ComparsionChartData, type RunMetricHistory, toComparisonChartData } from "./comparisonChartData";
+import { type AlignedChartData, downsampleChartData } from "./chartData";
+import { type RunMetricHistory, toComparisonChartData } from "./comparisonChartData";
 
 interface ComparisonChartProps {
   metricName: string;
@@ -10,7 +11,7 @@ interface ComparisonChartProps {
 const CHART_HEIGHT = 300;
 const SERIES_COLORS = ["#2563eb", "#dc6803", "#039855", "#7a5af8", "#db2777", "#0891b2"];
 
-function isSameChartData(left: ComparsionChartData, right: ComparsionChartData): boolean {
+function isSameChartData(left: AlignedChartData, right: AlignedChartData): boolean {
   if (left.length !== right.length) return false;
 
   for (let column = 0; column < left.length; column += 1) {
@@ -30,13 +31,14 @@ function isSameChartData(left: ComparsionChartData, right: ComparsionChartData):
 export function ComparisonChart({ metricName, histories }: ComparisonChartProps) {
   const rootRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<uPlot | null>(null);
-  const data = useMemo(() => toComparisonChartData(histories, metricName), [histories, metricName]);
-  const dataRef = useRef(data);
-  const previousDataRef = useRef(data);
+  const fullData = useMemo(() => toComparisonChartData(histories, metricName), [histories, metricName]);
+  const chartData = useMemo(() => downsampleChartData(fullData), [fullData]);
+  const dataRef = useRef(chartData);
+  const previousDataRef = useRef(chartData);
 
   useEffect(() => {
-    dataRef.current = data;
-  }, [data]);
+    dataRef.current = chartData;
+  }, [chartData]);
 
   const seriesIdentity = JSON.stringify(histories.map(({ run }) => [run.id, run.name]));
   const series = useMemo<uPlot.Series[]>(
@@ -92,14 +94,14 @@ export function ComparisonChart({ metricName, histories }: ComparisonChartProps)
   }, [metricName, series]);
 
   useEffect(() => {
-    // The page creates a new histories array on every render, so `data` is a
-    // new array even when nothing changed. Calling setData would reset uPlot's
+    // The page creates a new histories array on every render, so `chartData` is
+    // a new array even when nothing changed. Calling setData would reset uPlot's
     // scales (and the user's zoom); skip content-equal updates.
-    if (isSameChartData(previousDataRef.current, data)) return;
+    if (isSameChartData(previousDataRef.current, chartData)) return;
 
-    previousDataRef.current = data;
-    chartRef.current?.setData(data);
-  }, [data]);
+    previousDataRef.current = chartData;
+    chartRef.current?.setData(chartData);
+  }, [chartData]);
 
   return <div aria-label={`${metricName} comparison chart`} className="metric-chart" ref={rootRef} />;
 }

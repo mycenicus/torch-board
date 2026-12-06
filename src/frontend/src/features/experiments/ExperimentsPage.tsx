@@ -51,7 +51,7 @@ export function ExperimentsPage() {
 
       {experimentsQuery.isError ? (
         <p className="refresh-warning" role="status">
-          Could not refresh the experiment list. Showing the last loaded data.
+          Could not refresh the experiment list. Showing the last loaded data, which may be stale.
           <button className="text-button" onClick={() => void experimentsQuery.refetch()} type="button">
             Retry
           </button>
