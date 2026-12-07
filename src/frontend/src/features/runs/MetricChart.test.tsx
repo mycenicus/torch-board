@@ -2,6 +2,7 @@ import { render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { parseUUID4 } from "../../api/client";
 import type { MetricFloat } from "../../api/runs";
+import { CHART_POINT_TARGET } from "./chartData";
 import { MetricChart } from "./MetricChart";
 
 const uplotMocks = vi.hoisted(() => ({
@@ -94,14 +95,14 @@ describe("MetricChart", () => {
   });
 
   it("bounds the data passed to uPlot for long histories", () => {
-    const metrics = Array.from({ length: 12_001 }, (_, index) => metric(index + 1, index + 1, Math.sin(index / 10)));
+    const metrics = Array.from({ length: 24_000 }, (_, index) => metric(index + 1, index + 1, Math.sin(index / 10)));
 
     render(<MetricChart metricName="loss" metrics={metrics} />);
 
     const chartData = uplotMocks.constructor.mock.calls[0][1] as [number[], (number | null)[]];
 
-    expect(chartData[0].length).toBeLessThanOrEqual(12_002);
+    expect(chartData[0].length).toBeLessThanOrEqual(CHART_POINT_TARGET);
     expect(chartData[0][0]).toBe(1);
-    expect(chartData[0].at(-1)).toBe(12_001);
+    expect(chartData[0].at(-1)).toBe(24_000);
   });
 });
