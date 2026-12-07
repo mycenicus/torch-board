@@ -3,9 +3,9 @@ import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { ApiError, parseUUID4 } from "../../api/client";
 import { getRun, getRunMetrics, type RunStatus } from "../../api/runs";
-import { MetricChart } from "./MetricChart";
-import { preserveMetricCache } from "./metricCache";
-import { useLiveRunMetrics } from "./useLiveRunMetricHook";
+import { MetricChart } from "../../features/runs/MetricChart";
+import { preserveMetricCache } from "../../features/runs/metricCache";
+import { useLiveRunMetrics } from "../../features/runs/useLiveRunMetricHook";
 
 function formatDate(value: string | null): string {
   if (!value) return "-";

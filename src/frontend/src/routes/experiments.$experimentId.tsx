@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ExperimentDetailPage } from "../features/experiments/ExperimentDetailPage";
+import { ExperimentDetailPage } from "../pages/experiments/ExperimentDetailPage";
 
 export const Route = createFileRoute("/experiments/$experimentId")({
   params: {

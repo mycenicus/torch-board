@@ -1,6 +1,6 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { isUUID4, parseUUID4 } from "../api/client";
-import { RunDetailPage } from "../features/runs/RunDetailPage";
+import { RunDetailPage } from "../pages/runs/RunDetailPage";
 
 export const Route = createFileRoute("/runs/$runId")({
   params: {

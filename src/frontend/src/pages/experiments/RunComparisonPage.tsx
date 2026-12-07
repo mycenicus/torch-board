@@ -4,8 +4,8 @@ import { useState } from "react";
 import { ApiError, parseUUID4 } from "../../api/client";
 import { getExperiment, getRuns } from "../../api/experiments";
 import { getRunMetrics } from "../../api/runs";
-import { ComparisonChart } from "../runs/ComparisonChart";
-import { getComparisonMetricNames, type RunMetricHistory } from "../runs/comparisonChartData";
+import { ComparisonChart } from "../../features/runs/ComparisonChart";
+import { getComparisonMetricNames, type RunMetricHistory } from "../../features/runs/comparisonChartData";
 
 function formatRunNames(runs: Array<{ name: string }>): string {
   return runs.map(({ name }) => `"${name}"`).join(", ");
