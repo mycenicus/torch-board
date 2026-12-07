@@ -35,12 +35,23 @@ export function downsampleChartData(
   if (pointCount <= targetPoints) return data;
 
   // Every bucket can contribute at most two indices per series. Budgeting the
-  // bucket count against that keeps regular extrema near the target; null-gap
-  // markers (and the two endpoints) are added afterwards.
+  // bucket count against that keeps regular extrema near the target; global
+  // endpoints, per-series endpoints, and null-gap markers are added afterwards.
   const indicesPerBucket = Math.max(1, series.length * 2);
   const bucketCount = Math.max(1, Math.floor(targetPoints / indicesPerBucket));
   const bucketSize = Math.ceil(pointCount / bucketCount);
   const keptIndices = new Set<number>([0, pointCount - 1]);
+
+  // The shared endpoints preserve the domain. Each series also needs its own
+  // first and last recorded value; otherwise a run covering only a narrow part
+  // of the domain can be truncated to the bucket extrema in that range.
+  for (const column of series) {
+    const firstNumericIndex = findNearestNumericIndex(column, 0, 1);
+    if (firstNumericIndex !== undefined) keptIndices.add(firstNumericIndex);
+
+    const lastNumericIndex = findNearestNumericIndex(column, pointCount - 1, -1);
+    if (lastNumericIndex !== undefined) keptIndices.add(lastNumericIndex);
+  }
 
   for (let bucketStart = 0; bucketStart < pointCount; bucketStart += bucketSize) {
     const bucketEnd = Math.min(bucketStart + bucketSize, pointCount);
