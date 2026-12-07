@@ -150,7 +150,7 @@ describe("run detail route", () => {
       socket.sendMessage(JSON.stringify({ type: "metric_update", run_id: runId, metric: incomingMetric }));
     });
 
-    expect(queryClient.getQueryData(cacheKey)).toEqual([incomingMetric]);
+    await waitFor(() => expect(queryClient.getQueryData(cacheKey)).toEqual([incomingMetric]));
 
     await act(async () => {
       snapshotResponse.resolve(jsonResponse([]));
@@ -188,6 +188,72 @@ describe("run detail route", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 503");
   });
 
+  it("keeps cached run details visible when a run refetch fails", async () => {
+    let runResponse = jsonResponse(run);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path.endsWith("/metrics")) {
+          return Promise.resolve(
+            jsonResponse([{ id: 1, run_id: runId, name: "loss", value: 0.25, step: 4, recorded_at: run.created_at }]),
+          );
+        }
+
+        return Promise.resolve(runResponse);
+      }),
+    );
+    const { queryClient } = renderApp(`/runs/${runId}`);
+
+    expect(await screen.findByRole("heading", { name: "baseline run" })).toBeInTheDocument();
+    expect(await screen.findByLabelText("loss chart")).toBeInTheDocument();
+
+    runResponse = jsonResponse({}, 503);
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["runs", runId], exact: true });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Could not refresh run details (HTTP 503). Showing the last loaded data, which may be stale.",
+      ),
+    );
+    expect(screen.getByRole("heading", { name: "baseline run" })).toBeInTheDocument();
+    expect(screen.getByLabelText("loss chart")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("keeps cached metrics visible when a metrics refetch fails", async () => {
+    let metricsResponse = jsonResponse([
+      { id: 1, run_id: runId, name: "loss", value: 0.25, step: 4, recorded_at: run.created_at },
+    ]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const path = String(input);
+        if (path.endsWith("/metrics")) return Promise.resolve(metricsResponse);
+
+        return Promise.resolve(jsonResponse(run));
+      }),
+    );
+    const { queryClient } = renderApp(`/runs/${runId}`);
+
+    expect(await screen.findByLabelText("loss chart")).toBeInTheDocument();
+
+    metricsResponse = jsonResponse({}, 503);
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["runs", runId, "metrics"], exact: true });
+    });
+
+    await waitFor(() =>
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Could not refresh metrics (HTTP 503). Showing the last loaded data, which may be stale.",
+      ),
+    );
+    expect(screen.getByLabelText("loss chart")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
   it("rejects malformed UUIDs before calling the API", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
@@ -196,5 +262,66 @@ describe("run detail route", () => {
 
     expect(await screen.findByRole("heading", { name: "Page not found" })).toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refetches final metrics when run polling detects a terminal status", async () => {
+    const cacheKey = ["runs", runId, "metrics"] as const;
+    const initialMetric: MetricFloat = {
+      id: 10,
+      run_id: parseUUID4(runId),
+      name: "loss",
+      value: 0.1,
+      step: 10,
+      recorded_at: run.created_at,
+    };
+    const finalMetric: MetricFloat = {
+      id: 11,
+      run_id: parseUUID4(runId),
+      name: "loss",
+      value: 0.2,
+      step: 11,
+      recorded_at: run.created_at,
+    };
+
+    let runResponse = jsonResponse({ ...run, status: "running" });
+    let metricsRequestCount = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const path = String(input);
+
+        if (path.endsWith("/metrics")) {
+          metricsRequestCount += 1;
+          return Promise.resolve(
+            jsonResponse(metricsRequestCount === 1 ? [initialMetric] : [initialMetric, finalMetric]),
+          );
+        }
+
+        return Promise.resolve(runResponse);
+      }),
+    );
+
+    const { queryClient } = renderApp(`/runs/${runId}`);
+
+    expect(await screen.findByLabelText("loss chart")).toBeInTheDocument();
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1));
+
+    const socket = MockWebSocket.instances[0];
+    act(() => socket.open());
+    expect(await screen.findByText("Live updates: live")).toBeInTheDocument();
+
+    // This update is still inside the 100 ms batch window when the run finishes.
+    act(() => {
+      socket.sendMessage(JSON.stringify({ type: "metric_update", run_id: runId, metric: finalMetric }));
+    });
+
+    runResponse = jsonResponse({ ...run, status: "completed" });
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["runs", runId], exact: true });
+    });
+
+    await waitFor(() => expect(metricsRequestCount).toBe(2));
+    await waitFor(() => expect(queryClient.getQueryData(cacheKey)).toEqual([initialMetric, finalMetric]));
   });
 });

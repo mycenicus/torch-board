@@ -92,4 +92,16 @@ describe("MetricChart", () => {
     expect(observer.disconnected).toBe(true);
     expect(uplotMocks.chart.destroy).toHaveBeenCalledTimes(1);
   });
+
+  it("bounds the data passed to uPlot for long histories", () => {
+    const metrics = Array.from({ length: 12_001 }, (_, index) => metric(index + 1, index + 1, Math.sin(index / 10)));
+
+    render(<MetricChart metricName="loss" metrics={metrics} />);
+
+    const chartData = uplotMocks.constructor.mock.calls[0][1] as [number[], (number | null)[]];
+
+    expect(chartData[0].length).toBeLessThanOrEqual(12_002);
+    expect(chartData[0][0]).toBe(1);
+    expect(chartData[0].at(-1)).toBe(12_001);
+  });
 });

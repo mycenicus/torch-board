@@ -54,15 +54,24 @@ function renderLiveHook() {
   return { ...hook, queryClient };
 }
 
+function setDocumentVisibility(value: DocumentVisibilityState) {
+  Object.defineProperty(document, "visibilityState", { configurable: true, value });
+  act(() => {
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+}
+
 beforeEach(() => {
   MockWebSocket.instances = [];
   vi.stubGlobal("WebSocket", MockWebSocket);
   vi.spyOn(runsApi, "getRunMetricsAfter").mockResolvedValue([]);
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
 });
 
 afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
 });
 
 describe("useLiveRunMetrics", () => {
@@ -77,13 +86,65 @@ describe("useLiveRunMetrics", () => {
     });
 
     await waitFor(() => expect(result.current).toBe("live"));
+    const setQueryData = vi.spyOn(queryClient, "setQueryData");
 
     act(() => {
       socket.sendMessage(metricUpdate(update));
       socket.sendMessage(metricUpdate(update));
     });
 
-    expect(queryClient.getQueryData(metricsKey)).toEqual([update]);
+    await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([update]));
+    expect(setQueryData).toHaveBeenCalledTimes(1);
+  });
+
+  it("coalesces rapid live updates into one cache write", async () => {
+    const { queryClient, result } = renderLiveHook();
+    const socket = MockWebSocket.instances[0];
+
+    act(() => socket.open());
+    await waitFor(() => expect(result.current).toBe("live"));
+    const setQueryData = vi.spyOn(queryClient, "setQueryData");
+
+    act(() => {
+      socket.sendMessage(metricUpdate(metric(1, 1, 0.1)));
+      socket.sendMessage(metricUpdate(metric(2, 2, 0.2)));
+    });
+
+    expect(queryClient.getQueryData(metricsKey)).toBeUndefined();
+    await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toHaveLength(2));
+    expect(setQueryData).toHaveBeenCalledTimes(1);
+  });
+
+  it("pauses a hidden tab and recovers metrics missed while it was hidden", async () => {
+    const recovery = vi.mocked(runsApi.getRunMetricsAfter);
+    recovery
+      .mockReset()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([metric(2, 2, 0.2)]);
+
+    const { queryClient, result } = renderLiveHook();
+    const firstSocket = MockWebSocket.instances[0];
+
+    act(() => firstSocket.open());
+    await waitFor(() => expect(result.current).toBe("live"));
+
+    act(() => firstSocket.sendMessage(metricUpdate(metric(1, 1, 0.1))));
+    await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1)]));
+
+    // Queue another record and hide before its batch timer fires. The record
+    // must be recovered through the cursor rather than merged from the socket.
+    act(() => firstSocket.sendMessage(metricUpdate(metric(2, 2, 0.2))));
+    setDocumentVisibility("hidden");
+
+    expect(firstSocket.closeCalls).toBe(0);
+    expect(MockWebSocket.instances).toHaveLength(1);
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1)]);
+
+    setDocumentVisibility("visible");
+
+    await waitFor(() => expect(recovery).toHaveBeenCalledTimes(2));
+    expect(recovery).toHaveBeenLastCalledWith(runId, 1, expect.any(AbortSignal));
+    await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1), metric(2, 2, 0.2)]));
   });
 
   it("ignores malformed JSON, invalid values, and events for another run", async () => {
