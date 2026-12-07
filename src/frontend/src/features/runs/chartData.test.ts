@@ -61,6 +61,28 @@ describe("downsampleChartData", () => {
     expect(sampledB[sampledX.indexOf(50_004)]).toBe(4);
   });
 
+  it("bounds gap markers and their neighbors when gaps are dense", () => {
+    const pairCount = 20_000;
+    const pointCount = pairCount * 4;
+    const x = Array.from({ length: pointCount }, (_, index) => index);
+    const values: Array<number | null | undefined> = Array.from({ length: pointCount }, (_, index) => {
+      const offset = index % 4;
+      if (offset === 0) return 0.5;
+      if (offset === 1) return 1.5;
+      if (offset === 2) return null;
+      return undefined;
+    });
+
+    const [sampledX, sampledValues] = downsampleChartData([x, values]);
+
+    expect(sampledX.length).toBeLessThanOrEqual(CHART_POINT_TARGET);
+
+    const nullIndex = sampledValues.indexOf(null);
+    expect(nullIndex).toBeGreaterThan(0);
+    expect(typeof sampledValues[nullIndex - 1]).toBe("number");
+    expect(typeof sampledValues[nullIndex + 1]).toBe("number");
+  });
+
   it("keeps null gap boundaries and the adjacent numeric points", () => {
     const pointCount = 1_000;
     const x = Array.from({ length: pointCount }, (_, index) => index);

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import { useEffect, useRef } from "react";
 import { ApiError, parseUUID4 } from "../../api/client";
@@ -27,6 +27,7 @@ function isTerminalRunStatus(status: RunStatus | undefined): boolean {
 
 export function RunDetailPage() {
   const { runId } = useParams({ from: "/runs/$runId" });
+  const queryClient = useQueryClient();
 
   const runQuery = useQuery({
     queryKey: ["runs", runId],
@@ -64,8 +65,14 @@ export function RunDetailPage() {
     // Terminal status disables the live hook. Its cleanup discards a pending
     // WebSocket batch and aborts unfinished recovery, so reconcile against the
     // authoritative history once the run has finished.
-    void refetchMetrics();
-  }, [run?.status, refetchMetrics]);
+    void (async () => {
+      // query-core reuses an in-flight request when there is no cached data.
+      // Cancel the exact metrics request first so reconciliation always starts
+      // a fresh request containing the final history.
+      await queryClient.cancelQueries({ queryKey: ["runs", runId, "metrics"], exact: true });
+      await refetchMetrics();
+    })();
+  }, [queryClient, refetchMetrics, run?.status, runId]);
 
   if (runQuery.isPending) {
     return (

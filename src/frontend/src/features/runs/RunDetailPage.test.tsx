@@ -324,4 +324,49 @@ describe("run detail route", () => {
     await waitFor(() => expect(metricsRequestCount).toBe(2));
     await waitFor(() => expect(queryClient.getQueryData(cacheKey)).toEqual([initialMetric, finalMetric]));
   });
+
+  it("cancels an unresolved initial metrics request before reconciling", async () => {
+    const cacheKey = ["runs", runId, "metrics"] as const;
+    const finalMetric: MetricFloat = {
+      id: 11,
+      run_id: parseUUID4(runId),
+      name: "loss",
+      value: 0.2,
+      step: 11,
+      recorded_at: run.created_at,
+    };
+    const initialSnapshot = deferred<Response>();
+
+    let runResponse = jsonResponse({ ...run, status: "running" });
+    let metricsRequestCount = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: RequestInfo | URL) => {
+        const path = String(input);
+
+        if (path.endsWith("/metrics")) {
+          metricsRequestCount += 1;
+          return metricsRequestCount === 1 ? initialSnapshot.promise : Promise.resolve(jsonResponse([finalMetric]));
+        }
+
+        return Promise.resolve(runResponse);
+      }),
+    );
+
+    const { queryClient } = renderApp(`/runs/${runId}`);
+
+    expect(await screen.findByRole("heading", { name: "baseline run" })).toBeInTheDocument();
+    await waitFor(() => expect(metricsRequestCount).toBe(1));
+    expect(screen.queryByLabelText("loss chart")).not.toBeInTheDocument();
+
+    runResponse = jsonResponse({ ...run, status: "completed" });
+    await act(async () => {
+      await queryClient.refetchQueries({ queryKey: ["runs", runId], exact: true });
+    });
+
+    await waitFor(() => expect(metricsRequestCount).toBe(2));
+    expect(await screen.findByLabelText("loss chart")).toBeInTheDocument();
+    await waitFor(() => expect(queryClient.getQueryData(cacheKey)).toEqual([finalMetric]));
+  });
 });

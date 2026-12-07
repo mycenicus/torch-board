@@ -9,6 +9,11 @@ export type AlignedChartData = [number[], ...(number | null | undefined)[][]];
 
 export const CHART_POINT_TARGET = 12_000;
 
+// Gap markers share the target with bucket extrema. Reserve at most half of
+// the remaining budget for them; when there are more gaps than that, keep an
+// evenly spaced subset of complete gap groups.
+const GAP_BUDGET_SHARE = 0.5;
+
 function findNearestNumericIndex(
   column: readonly (number | null | undefined)[],
   start: number,
@@ -19,6 +24,66 @@ function findNearestNumericIndex(
   }
 
   return undefined;
+}
+
+function collectGapGroups(series: readonly (number | null | undefined)[][], pointCount: number): number[][] {
+  const groups: number[][] = [];
+
+  for (const column of series) {
+    for (let index = 0; index < pointCount; index += 1) {
+      if (column[index] !== null) continue;
+
+      const gapStart = index;
+      while (index + 1 < pointCount && column[index + 1] === null) index += 1;
+      const gapEnd = index;
+
+      // Keep the null run boundaries and the numeric points on either side so
+      // uPlot still clips the line across the same gap after downsampling.
+      const group = new Set<number>([gapStart, gapEnd]);
+
+      const before = findNearestNumericIndex(column, gapStart - 1, -1);
+      if (before !== undefined) group.add(before);
+
+      const after = findNearestNumericIndex(column, gapEnd + 1, 1);
+      if (after !== undefined) group.add(after);
+
+      groups.push([...group]);
+    }
+  }
+
+  return groups;
+}
+
+function selectBoundedGapIndices(
+  groups: readonly number[][],
+  budget: number,
+  alreadyKept: ReadonlySet<number>,
+): Set<number> {
+  const selected = new Set<number>();
+  if (budget <= 0 || groups.length === 0) return selected;
+
+  const allIndices = new Set<number>();
+  for (const group of groups) {
+    for (const index of group) allIndices.add(index);
+  }
+
+  const averageGroupSize = Math.max(1, Math.ceil(allIndices.size / groups.length));
+  const maxGroups = Math.max(1, Math.floor(budget / averageGroupSize));
+  const stride = Math.max(1, Math.ceil(groups.length / maxGroups));
+
+  let used = 0;
+
+  for (let groupIndex = 0; groupIndex < groups.length; groupIndex += stride) {
+    const additions = groups[groupIndex].filter((index) => !alreadyKept.has(index) && !selected.has(index));
+
+    if (additions.length === 0) continue;
+    if (used + additions.length > budget) continue;
+
+    for (const index of additions) selected.add(index);
+    used += additions.length;
+  }
+
+  return selected;
 }
 
 export function downsampleChartData(
@@ -34,12 +99,6 @@ export function downsampleChartData(
 
   if (pointCount <= targetPoints) return data;
 
-  // Every bucket can contribute at most two indices per series. Budgeting the
-  // bucket count against that keeps regular extrema near the target; global
-  // endpoints, per-series endpoints, and null-gap markers are added afterwards.
-  const indicesPerBucket = Math.max(1, series.length * 2);
-  const bucketCount = Math.max(1, Math.floor(targetPoints / indicesPerBucket));
-  const bucketSize = Math.ceil(pointCount / bucketCount);
   const keptIndices = new Set<number>([0, pointCount - 1]);
 
   // The shared endpoints preserve the domain. Each series also needs its own
@@ -53,53 +112,65 @@ export function downsampleChartData(
     if (lastNumericIndex !== undefined) keptIndices.add(lastNumericIndex);
   }
 
-  for (let bucketStart = 0; bucketStart < pointCount; bucketStart += bucketSize) {
-    const bucketEnd = Math.min(bucketStart + bucketSize, pointCount);
-
-    for (const column of series) {
-      let minIndex = -1;
-      let maxIndex = -1;
-      let minValue = Number.POSITIVE_INFINITY;
-      let maxValue = Number.NEGATIVE_INFINITY;
-
-      for (let index = bucketStart; index < bucketEnd; index += 1) {
-        const value = column[index];
-        if (value === null || value === undefined) continue;
-
-        if (value < minValue) {
-          minValue = value;
-          minIndex = index;
-        }
-
-        if (value > maxValue) {
-          maxValue = value;
-          maxIndex = index;
-        }
-      }
-
-      if (minIndex !== -1) keptIndices.add(minIndex);
-      if (maxIndex !== -1) keptIndices.add(maxIndex);
-    }
+  // Gap markers and their adjacent numeric points are part of the output
+  // budget. If every gap cannot fit, keep complete gap groups at a regular
+  // stride so the fallback is bounded and still spread across the domain.
+  // Gaps outside the retained subset are bridged in the chart; the query cache
+  // still contains the full aligned history.
+  const gapGroups = collectGapGroups(series, pointCount);
+  const allGapIndices = new Set<number>();
+  for (const group of gapGroups) {
+    for (const index of group) allGapIndices.add(index);
   }
 
-  for (const column of series) {
-    for (let index = 0; index < pointCount; index += 1) {
-      if (column[index] !== null) continue;
+  let extraGapIndices = 0;
+  for (const index of allGapIndices) {
+    if (!keptIndices.has(index)) extraGapIndices += 1;
+  }
 
-      const gapStart = index;
-      while (index + 1 < pointCount && column[index + 1] === null) index += 1;
-      const gapEnd = index;
+  const remainingBudget = Math.max(0, targetPoints - keptIndices.size);
+  const gapBudget = Math.min(extraGapIndices, Math.floor(remainingBudget * GAP_BUDGET_SHARE));
+  const gapIndices =
+    extraGapIndices <= gapBudget ? allGapIndices : selectBoundedGapIndices(gapGroups, gapBudget, keptIndices);
 
-      // Keep the null run boundaries and the numeric points on either side so
-      // uPlot still clips the line across the same gap after downsampling.
-      keptIndices.add(gapStart);
-      keptIndices.add(gapEnd);
+  for (const index of gapIndices) keptIndices.add(index);
 
-      const before = findNearestNumericIndex(column, gapStart - 1, -1);
-      if (before !== undefined) keptIndices.add(before);
+  // Every bucket can contribute at most two indices per series. Spend only the
+  // budget left after endpoints and gap groups so the final table stays capped.
+  const extremaBudget = Math.max(0, targetPoints - keptIndices.size);
+  const indicesPerBucket = Math.max(1, series.length * 2);
+  const bucketCount = Math.floor(extremaBudget / indicesPerBucket);
 
-      const after = findNearestNumericIndex(column, gapEnd + 1, 1);
-      if (after !== undefined) keptIndices.add(after);
+  if (bucketCount > 0) {
+    const bucketSize = Math.ceil(pointCount / bucketCount);
+
+    for (let bucketStart = 0; bucketStart < pointCount; bucketStart += bucketSize) {
+      const bucketEnd = Math.min(bucketStart + bucketSize, pointCount);
+
+      for (const column of series) {
+        let minIndex = -1;
+        let maxIndex = -1;
+        let minValue = Number.POSITIVE_INFINITY;
+        let maxValue = Number.NEGATIVE_INFINITY;
+
+        for (let index = bucketStart; index < bucketEnd; index += 1) {
+          const value = column[index];
+          if (value === null || value === undefined) continue;
+
+          if (value < minValue) {
+            minValue = value;
+            minIndex = index;
+          }
+
+          if (value > maxValue) {
+            maxValue = value;
+            maxIndex = index;
+          }
+        }
+
+        if (minIndex !== -1) keptIndices.add(minIndex);
+        if (maxIndex !== -1) keptIndices.add(maxIndex);
+      }
     }
   }
 

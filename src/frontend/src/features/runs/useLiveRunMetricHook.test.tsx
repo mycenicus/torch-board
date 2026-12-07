@@ -6,7 +6,7 @@ import { parseUUID4 } from "../../api/client";
 import type { MetricFloat } from "../../api/runs";
 import * as runsApi from "../../api/runs";
 import { MockWebSocket } from "../../test/MockWebSocket";
-import { useLiveRunMetrics } from "./useLiveRunMetricHook";
+import { LIVE_METRIC_BATCH_MS, useLiveRunMetrics } from "./useLiveRunMetricHook";
 
 const runId = parseUUID4("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11");
 const metricsKey = ["runs", runId, "metrics"] as const;
@@ -131,14 +131,22 @@ describe("useLiveRunMetrics", () => {
     act(() => firstSocket.sendMessage(metricUpdate(metric(1, 1, 0.1))));
     await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1)]));
 
-    // Queue another record and hide before its batch timer fires. The record
-    // must be recovered through the cursor rather than merged from the socket.
+    // Queue another record and hide before its batch timer fires. Keep the
+    // document hidden through the batch deadline so the pending timer is
+    // provably canceled rather than merely delayed until after recovery.
+    vi.useFakeTimers();
     act(() => firstSocket.sendMessage(metricUpdate(metric(2, 2, 0.2))));
     setDocumentVisibility("hidden");
 
     expect(firstSocket.closeCalls).toBe(0);
     expect(MockWebSocket.instances).toHaveLength(1);
     expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1)]);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(LIVE_METRIC_BATCH_MS);
+    });
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1)]);
+    vi.useRealTimers();
 
     setDocumentVisibility("visible");
 
