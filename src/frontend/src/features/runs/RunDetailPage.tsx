@@ -1,7 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
+import { useEffect, useRef } from "react";
 import { ApiError, parseUUID4 } from "../../api/client";
-import { getRun, getRunMetrics } from "../../api/runs";
+import { getRun, getRunMetrics, type RunStatus } from "../../api/runs";
 import { MetricChart } from "./MetricChart";
 import { preserveMetricCache } from "./metricCache";
 import { useLiveRunMetrics } from "./useLiveRunMetricHook";
@@ -14,6 +15,14 @@ function formatDate(value: string | null): string {
 
 function apiErrorSuffix(error: unknown): string {
   return error instanceof ApiError ? ` (HTTP ${error.status})` : "";
+}
+
+function isLiveRunStatus(status: RunStatus | undefined): boolean {
+  return status === "pending" || status === "running";
+}
+
+function isTerminalRunStatus(status: RunStatus | undefined): boolean {
+  return status === "completed" || status === "failed";
 }
 
 export function RunDetailPage() {
@@ -40,8 +49,23 @@ export function RunDetailPage() {
   });
 
   const run = runQuery.data;
-  const isLiveRun = run?.status == "pending" || run?.status == "running";
+  const isLiveRun = isLiveRunStatus(run?.status);
   const liveState = useLiveRunMetrics(run?.id, isLiveRun);
+  const previousRunStatusRef = useRef<RunStatus | undefined>(run?.status);
+  const refetchMetrics = metricsQuery.refetch;
+
+  useEffect(() => {
+    const status = run?.status;
+    const previousStatus = previousRunStatusRef.current;
+    previousRunStatusRef.current = status;
+
+    if (!isLiveRunStatus(previousStatus) || !isTerminalRunStatus(status)) return;
+
+    // Terminal status disables the live hook. Its cleanup discards a pending
+    // WebSocket batch and aborts unfinished recovery, so reconcile against the
+    // authoritative history once the run has finished.
+    void refetchMetrics();
+  }, [run?.status, refetchMetrics]);
 
   if (runQuery.isPending) {
     return (

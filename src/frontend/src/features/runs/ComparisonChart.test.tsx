@@ -112,4 +112,16 @@ describe("ComparisonChart lifecycle", () => {
       [undefined, 0.4],
     ]);
   });
+
+  it("bounds the aligned data passed to uPlot for long histories", () => {
+    const metrics = Array.from({ length: 12_001 }, (_, index) => metric(runA, index + 1, Math.sin(index / 10)));
+
+    render(<ComparisonChart histories={[{ run: runA, metrics }]} metricName="loss" />);
+
+    const data = chartMocks.constructor.mock.calls[0][1] as [number[], ...(number | null | undefined)[][]];
+
+    expect(data[0].length).toBeLessThanOrEqual(12_002);
+    expect(data[0][0]).toBe(1);
+    expect(data[0].at(-1)).toBe(12_001);
+  });
 });
