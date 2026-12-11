@@ -8,7 +8,7 @@ import { MockWebSocket } from "../../test/MockWebSocket";
 import { jsonResponse } from "../../test/mockResponse";
 import { renderApp } from "../../test/renderApp";
 
-vi.mock("./MetricChart", () => ({
+vi.mock("../../features/runs/MetricChart", () => ({
   MetricChart: ({ metricName }: { metricName: string }) => <div aria-label={`${metricName} chart`} />,
 }));
 
