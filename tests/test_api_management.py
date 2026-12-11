@@ -1,11 +1,11 @@
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, select
-from sqlalchemy.orm import Session, sessionmaker
+from httpx2 import ASGITransport, AsyncClient
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from board.db.database import TelemetryBase, get_db
@@ -14,75 +14,87 @@ from board.main import app
 
 
 @pytest.fixture
-def test_session_factory() -> Generator[sessionmaker[Session]]:
-    engine = create_engine(
-        "sqlite://",
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+async def test_session_factory() -> AsyncGenerator[async_sessionmaker[AsyncSession]]:
+    engine = create_async_engine(
+        "sqlite+aiosqlite://",
         connect_args={"check_same_thread": False},
         poolclass=StaticPool,
     )
 
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection, record):
+    @event.listens_for(engine.sync_engine, "connect")
+    def enable_foreign_keys(connection, _record):
         cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    TelemetryBase.metadata.create_all(engine)
-
-    factory = sessionmaker(bind=engine)
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
 
     try:
-        yield factory
+        async with engine.begin() as conn:
+            await conn.run_sync(TelemetryBase.metadata.create_all)
+
+        yield async_sessionmaker(bind=engine, expire_on_commit=False)
     finally:
-        engine.dispose()
+        await engine.dispose()
 
 
 @pytest.fixture
-def client(
-    test_session_factory: sessionmaker[Session],
-) -> Generator[TestClient]:
-    def override_get_db() -> Generator[Session]:
-        with test_session_factory() as session:
+async def client(
+    test_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncGenerator[AsyncClient]:
+    async def override_get_db() -> AsyncGenerator[AsyncSession]:
+        async with test_session_factory() as session:
             yield session
 
     app.dependency_overrides[get_db] = override_get_db
 
     try:
-        with TestClient(app) as test_client:
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as test_client,
+        ):
             yield test_client
     finally:
         app.dependency_overrides.clear()
 
 
-def create_experiment(
-    test_session_factory: sessionmaker[Session],
+async def create_experiment(
+    test_session_factory: async_sessionmaker[AsyncSession],
     name: str = "Test experiment",
     created_at: datetime | None = None,
 ) -> int:
-    with test_session_factory() as session:
+    async with test_session_factory() as session:
         experiment = Experiment(name=name, created_at=created_at)
         session.add(experiment)
-        session.commit()
+        await session.commit()
         return experiment.id
 
 
 # --------------------------- EXPERIMENT -------------------------------------
 
 
-def test_get_experiments_empty(client: TestClient):
-    response = client.get("/api/v1/experiments")
+@pytest.mark.anyio
+async def test_get_experiments_empty(client: AsyncClient):
+    response = await client.get("/api/v1/experiments")
 
     assert response.status_code == 200
     assert response.json() == []
 
 
-def test_get_experiments(
-    client: TestClient, test_session_factory: sessionmaker[Session]
+@pytest.mark.anyio
+async def test_get_experiments(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
 ):
-    create_experiment(test_session_factory, "Experiment A")
-    create_experiment(test_session_factory, "Experiment B")
+    await create_experiment(test_session_factory, "Experiment A")
+    await create_experiment(test_session_factory, "Experiment B")
 
-    response = client.get("/api/v1/experiments")
+    response = await client.get("/api/v1/experiments")
 
     assert response.status_code == 200
 
@@ -94,22 +106,23 @@ def test_get_experiments(
     }
 
 
-def test_get_experiments_newest_first(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_experiments_newest_first(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    create_experiment(
+    await create_experiment(
         test_session_factory,
         "Older experiment",
         datetime(2026, 1, 1, tzinfo=UTC),
     )
-    create_experiment(
+    await create_experiment(
         test_session_factory,
         "Newer experiment",
         datetime(2026, 1, 2, tzinfo=UTC),
     )
 
-    response = client.get("/api/v1/experiments")
+    response = await client.get("/api/v1/experiments")
 
     assert response.status_code == 200
     assert [item["name"] for item in response.json()] == [
@@ -118,13 +131,14 @@ def test_get_experiments_newest_first(
     ]
 
 
-def test_get_experiment(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_experiment(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    experiment_id = create_experiment(test_session_factory)
+    experiment_id = await create_experiment(test_session_factory)
 
-    response = client.get(f"/api/v1/experiments/{experiment_id}")
+    response = await client.get(f"/api/v1/experiments/{experiment_id}")
 
     assert response.status_code == 200
 
@@ -135,14 +149,16 @@ def test_get_experiment(
     assert data["created_at"] is not None
 
 
-def test_get_experiment_not_found(client: TestClient):
-    response = client.get("/api/v1/experiments/999")
+@pytest.mark.anyio
+async def test_get_experiment_not_found(client: AsyncClient):
+    response = await client.get("/api/v1/experiments/999")
 
     assert response.status_code == 404
 
 
-def test_create_experiment(client: TestClient):
-    response = client.post(
+@pytest.mark.anyio
+async def test_create_experiment(client: AsyncClient):
+    response = await client.post(
         "/api/v1/experiments",
         json={
             "name": "Test experiment",
@@ -160,8 +176,9 @@ def test_create_experiment(client: TestClient):
     assert data["created_at"] is not None
 
 
-def test_create_experiment_without_description(client: TestClient):
-    response = client.post(
+@pytest.mark.anyio
+async def test_create_experiment_without_description(client: AsyncClient):
+    response = await client.post(
         "/api/v1/experiments",
         json={"name": "Test experiment"},
     )
@@ -177,11 +194,12 @@ def test_create_experiment_without_description(client: TestClient):
         "a" * 31,
     ],
 )
-def test_create_experiment_with_invalid_name(
-    client: TestClient,
+@pytest.mark.anyio
+async def test_create_experiment_with_invalid_name(
+    client: AsyncClient,
     name: str,
 ):
-    response = client.post(
+    response = await client.post(
         "/api/v1/experiments",
         json={"name": name},
     )
@@ -192,13 +210,13 @@ def test_create_experiment_with_invalid_name(
 # -------------------- EXPERIMENT RUNS ---------------------------------------
 
 
-def create_run(
-    test_session_factory: sessionmaker[Session],
+async def create_run(
+    test_session_factory: async_sessionmaker[AsyncSession],
     experiment_id: int,
     name: str = "Test run",
     created_at: datetime | None = None,
 ) -> UUID:
-    with test_session_factory() as session:
+    async with test_session_factory() as session:
         run = Run(
             experiment_id=experiment_id,
             name=name,
@@ -206,38 +224,41 @@ def create_run(
             created_at=created_at,
         )
         session.add(run)
-        session.commit()
+        await session.commit()
         return run.id
 
 
-def test_get_experiment_runs_empty(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_experiment_runs_empty(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    experiment_id = create_experiment(test_session_factory)
+    experiment_id = await create_experiment(test_session_factory)
 
-    response = client.get(f"/api/v1/experiments/{experiment_id}/runs")
+    response = await client.get(f"/api/v1/experiments/{experiment_id}/runs")
 
     assert response.status_code == 200
     assert response.json() == []
 
 
-def test_get_experiment_runs_not_found(client: TestClient):
-    response = client.get("/api/v1/experiments/999/runs")
+@pytest.mark.anyio
+async def test_get_experiment_runs_not_found(client: AsyncClient):
+    response = await client.get("/api/v1/experiments/999/runs")
 
     assert response.status_code == 404
 
 
-def test_get_experiment_runs(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_experiment_runs(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    experiment_id = create_experiment(test_session_factory)
+    experiment_id = await create_experiment(test_session_factory)
 
-    create_run(test_session_factory, experiment_id, "Run A")
-    create_run(test_session_factory, experiment_id, "Run B")
+    await create_run(test_session_factory, experiment_id, "Run A")
+    await create_run(test_session_factory, experiment_id, "Run B")
 
-    response = client.get(f"/api/v1/experiments/{experiment_id}/runs")
+    response = await client.get(f"/api/v1/experiments/{experiment_id}/runs")
 
     assert response.status_code == 200
 
@@ -251,26 +272,27 @@ def test_get_experiment_runs(
         assert run["model_name"] == "ResNet18"
 
 
-def test_get_experiment_runs_newest_first(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_experiment_runs_newest_first(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    experiment_id = create_experiment(test_session_factory)
+    experiment_id = await create_experiment(test_session_factory)
 
-    create_run(
+    await create_run(
         test_session_factory,
         experiment_id,
         "Older run",
         datetime(2026, 1, 1, tzinfo=UTC),
     )
-    create_run(
+    await create_run(
         test_session_factory,
         experiment_id,
         "Newer run",
         datetime(2026, 1, 2, tzinfo=UTC),
     )
 
-    response = client.get(f"/api/v1/experiments/{experiment_id}/runs")
+    response = await client.get(f"/api/v1/experiments/{experiment_id}/runs")
 
     assert response.status_code == 200
     assert [item["name"] for item in response.json()] == [
@@ -282,14 +304,15 @@ def test_get_experiment_runs_newest_first(
 # -------------------------- RUN ---------------------------------------------
 
 
-def test_get_run(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_run(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    experiment_id = create_experiment(test_session_factory)
-    run_id = create_run(test_session_factory, experiment_id)
+    experiment_id = await create_experiment(test_session_factory)
+    run_id = await create_run(test_session_factory, experiment_id)
 
-    response = client.get(f"/api/v1/runs/{run_id}")
+    response = await client.get(f"/api/v1/runs/{run_id}")
 
     assert response.status_code == 200
 
@@ -302,24 +325,27 @@ def test_get_run(
     assert data["created_at"] is not None
 
 
-def test_get_run_not_found(client: TestClient):
-    response = client.get(f"/api/v1/runs/{uuid4()}")
+@pytest.mark.anyio
+async def test_get_run_not_found(client: AsyncClient):
+    response = await client.get(f"/api/v1/runs/{uuid4()}")
 
     assert response.status_code == 404
 
 
-def test_get_run_invalid_uuid(client: TestClient):
-    response = client.get("/api/v1/runs/not-a-uuid")
+@pytest.mark.anyio
+async def test_get_run_invalid_uuid(client: AsyncClient):
+    response = await client.get("/api/v1/runs/not-a-uuid")
 
     assert response.status_code == 422
 
 
-def test_create_run(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_create_run(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
     # First create an experiment.
-    experiment_response = client.post(
+    experiment_response = await client.post(
         "/api/v1/experiments",
         json={"name": "Test experiment"},
     )
@@ -327,7 +353,7 @@ def test_create_run(
     experiment_id = experiment_response.json()["id"]
 
     # Then create a run belonging to that experiment.
-    response = client.post(
+    response = await client.post(
         f"/api/v1/experiments/{experiment_id}/runs",
         json={
             "name": "First run",
@@ -347,15 +373,18 @@ def test_create_run(
     assert data["created_at"] is not None
 
     # Verify that the run was actually persisted.
-    with test_session_factory() as session:
-        run = session.scalar(select(Run).where(Run.experiment_id == experiment_id))
+    async with test_session_factory() as session:
+        run = await session.scalar(
+            select(Run).where(Run.experiment_id == experiment_id)
+        )
 
         assert run is not None
         assert run.name == "First run"
 
 
-def test_create_run_for_nonexistent_experiment(client: TestClient):
-    response = client.post(
+@pytest.mark.anyio
+async def test_create_run_for_nonexistent_experiment(client: AsyncClient):
+    response = await client.post(
         "/api/v1/experiments/999/runs",
         json={
             "name": "First run",
@@ -373,17 +402,18 @@ def test_create_run_for_nonexistent_experiment(client: TestClient):
         {"name": "First run", "model_name": ""},
     ],
 )
-def test_create_run_with_invalid_data(
-    client: TestClient,
+@pytest.mark.anyio
+async def test_create_run_with_invalid_data(
+    client: AsyncClient,
     payload: dict[str, str],
 ):
-    experiment_response = client.post(
+    experiment_response = await client.post(
         "/api/v1/experiments",
         json={"name": "Test experiment"},
     )
     experiment_id = experiment_response.json()["id"]
 
-    response = client.post(
+    response = await client.post(
         f"/api/v1/experiments/{experiment_id}/runs",
         json=payload,
     )
@@ -394,10 +424,10 @@ def test_create_run_with_invalid_data(
 # -------------------------- METRICFLOAT -------------------------------------
 
 
-def create_run_with_metrics(
-    test_session_factory: sessionmaker[Session],
+async def create_run_with_metrics(
+    test_session_factory: async_sessionmaker[AsyncSession],
 ) -> str:
-    with test_session_factory() as session:
+    async with test_session_factory() as session:
         experiment = Experiment(name="Test experiment")
 
         run = Run(
@@ -415,16 +445,17 @@ def create_run_with_metrics(
         ]
 
         session.add(experiment)
-        session.commit()
+        await session.commit()
 
         return str(run.id)
 
 
-def test_get_run_metrics_empty(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_run_metrics_empty(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    with test_session_factory() as session:
+    async with test_session_factory() as session:
         experiment = Experiment(name="Test experiment")
         run = Run(
             experiment=experiment,
@@ -432,34 +463,37 @@ def test_get_run_metrics_empty(
             model_name="ResNet18",
         )
         session.add(experiment)
-        session.commit()
+        await session.commit()
         run_id = str(run.id)
 
-    response = client.get(f"/api/v1/runs/{run_id}/metrics")
+    response = await client.get(f"/api/v1/runs/{run_id}/metrics")
 
     assert response.status_code == 200
     assert response.json() == []
 
 
-def test_get_run_metrics_not_found(client: TestClient):
-    response = client.get(f"/api/v1/runs/{uuid4()}/metrics")
+@pytest.mark.anyio
+async def test_get_run_metrics_not_found(client: AsyncClient):
+    response = await client.get(f"/api/v1/runs/{uuid4()}/metrics")
 
     assert response.status_code == 404
 
 
-def test_get_run_metrics_invalid_uuid(client: TestClient):
-    response = client.get("/api/v1/runs/not-a-uuid/metrics")
+@pytest.mark.anyio
+async def test_get_run_metrics_invalid_uuid(client: AsyncClient):
+    response = await client.get("/api/v1/runs/not-a-uuid/metrics")
 
     assert response.status_code == 422
 
 
-def test_get_run_metrics(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_run_metrics(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    run_id = create_run_with_metrics(test_session_factory)
+    run_id = await create_run_with_metrics(test_session_factory)
 
-    response = client.get(f"/api/v1/runs/{run_id}/metrics")
+    response = await client.get(f"/api/v1/runs/{run_id}/metrics")
 
     assert response.status_code == 200
 
@@ -481,13 +515,14 @@ def test_get_run_metrics(
         assert metric["recorded_at"] is not None
 
 
-def test_get_run_metrics_ordered_by_step_and_id(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_run_metrics_ordered_by_step_and_id(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    run_id = create_run_with_metrics(test_session_factory)
+    run_id = await create_run_with_metrics(test_session_factory)
 
-    response = client.get(f"/api/v1/runs/{run_id}/metrics")
+    response = await client.get(f"/api/v1/runs/{run_id}/metrics")
 
     assert response.status_code == 200
 
@@ -504,15 +539,16 @@ def test_get_run_metrics_ordered_by_step_and_id(
     assert [metric["step"] for metric in data] == [1, 1, 2, 2]
 
 
-def test_get_run_metrics_after_id_is_limited_and_ordered_by_id(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_get_run_metrics_after_id_is_limited_and_ordered_by_id(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ):
-    run_id = create_run_with_metrics(test_session_factory)
-    all_metrics = client.get(f"/api/v1/runs/{run_id}/metrics").json()
+    run_id = await create_run_with_metrics(test_session_factory)
+    all_metrics = (await client.get(f"/api/v1/runs/{run_id}/metrics")).json()
     cursor = all_metrics[0]["id"]
 
-    response = client.get(
+    response = await client.get(
         f"/api/v1/runs/{run_id}/metrics",
         params={"after_id": cursor, "limit": 2},
     )
