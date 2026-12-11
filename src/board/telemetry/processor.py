@@ -1,9 +1,9 @@
 import logging
 
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from board.api.schemas import MetricFloatResponse
-from board.db.database import SessionLocal
+from board.db.database import AsyncSessionLocal
 from board.db.models import MetricFloat, Run
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.protocol import TelemetryMessage
@@ -17,10 +17,9 @@ class UnknownRunError(Exception):
 
 
 # This is rather a dispatcher to handlers
-# FIXME: we want async processor, but DB engine is synchronous
 async def process_telemetry_message(
     message: TelemetryMessage,
-    session_factory: sessionmaker[Session] = SessionLocal,
+    session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
     ws_connection_manager: WebSocketsManager | None = None,
 ) -> None:
     """Validate and persist one message asynchronously"""
@@ -34,7 +33,6 @@ async def process_telemetry_message(
         message.sequence,
     )
 
-    # FIXME: all handlers are synchronous. Read above FIXME for why
     match message.event_type:
         case "metrics.batch":
             if not isinstance(payload, MetricBatch):
@@ -42,7 +40,7 @@ async def process_telemetry_message(
 
             logger.info("Called handler for %s", message.event_type)
 
-            records = handle_metrics_batch(session_factory, message, payload)
+            records = await handle_metrics_batch(session_factory, message, payload)
 
             if ws_connection_manager is not None:
                 logger.info("WebSockets are now handling metrics")
@@ -54,19 +52,19 @@ async def process_telemetry_message(
                 raise TypeError("Unexpected payload type for metrics.batch")
 
             logger.info("Called handler for %s", message.event_type)
-            handle_run_status(session_factory, message, payload)
+            await handle_run_status(session_factory, message, payload)
 
         case _:
             logger.info("Ignoring unsupported event: %s", message.event_type)
 
 
-def handle_metrics_batch(
-    session_factory: sessionmaker[Session],
+async def handle_metrics_batch(
+    session_factory: async_sessionmaker[AsyncSession],
     message: TelemetryMessage,
     payload: MetricBatch,
 ) -> list[dict[str, object]]:
-    with session_factory.begin() as session:
-        run = session.get(Run, message.run_id)
+    async with session_factory.begin() as session:
+        run = await session.get(Run, message.run_id)
 
         if run is None:
             raise UnknownRunError(f"Run {message.run_id} does not exist")
@@ -83,7 +81,7 @@ def handle_metrics_batch(
         ]
 
         session.add_all(metrics)
-        session.flush()
+        await session.flush()
 
         records = [
             MetricFloatResponse.model_validate(metric).model_dump(mode="json")
@@ -100,13 +98,13 @@ def handle_metrics_batch(
     return records
 
 
-def handle_run_status(
-    session_factory: sessionmaker[Session],
+async def handle_run_status(
+    session_factory: async_sessionmaker[AsyncSession],
     message: TelemetryMessage,
     payload: RunStatus,
 ) -> None:
-    with session_factory.begin() as session:
-        run = session.get(Run, message.run_id)
+    async with session_factory.begin() as session:
+        run = await session.get(Run, message.run_id)
 
         if run is None:
             raise UnknownRunError(f"Run {message.run_id} does not exist")

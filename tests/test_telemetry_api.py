@@ -1,8 +1,34 @@
+from collections.abc import AsyncGenerator
 from uuid import uuid4
 
-from fastapi.testclient import TestClient
+import pytest
+from httpx2 import ASGITransport, AsyncClient
 
-from board.main import app
+from board import main
+from board.telemetry.protocol import TelemetryMessage
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]:
+    async def ignore_persistence(_message: TelemetryMessage, **_kwargs: object) -> None:
+        pass
+
+    # Startup captures the handler when it constructs the worker.
+    monkeypatch.setattr(main, "process_telemetry_message", ignore_persistence)
+
+    app = main.app
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://test"
+        ) as test_client,
+    ):
+        yield test_client
 
 
 def valid_message():
@@ -29,52 +55,52 @@ def valid_message():
     }
 
 
-def test_receive_telemetry():
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/telemetry",
-            json=valid_message(),
-        )
+@pytest.mark.anyio
+async def test_receive_telemetry(client: AsyncClient):
+    response = await client.post(
+        "/api/v1/telemetry",
+        json=valid_message(),
+    )
 
-        assert response.status_code == 202
-        assert response.json()["status"] == "accepted"
-        assert "message_id" in response.json()
+    assert response.status_code == 202
+    assert response.json()["status"] == "accepted"
+    assert "message_id" in response.json()
 
 
-def test_invalid_telemetry_envelope():
+@pytest.mark.anyio
+async def test_invalid_telemetry_envelope(client: AsyncClient):
     payload = valid_message()
     payload["sequence"] = -1
 
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/telemetry",
-            json=payload,
-        )
+    response = await client.post(
+        "/api/v1/telemetry",
+        json=payload,
+    )
 
-        assert response.status_code == 422
+    assert response.status_code == 422
 
 
-def test_invalid_event_payload():
+@pytest.mark.anyio
+async def test_invalid_event_payload(client: AsyncClient):
     payload = valid_message()
     payload["payload"] = {"metrics": [{"value": 0.42}]}
 
-    with TestClient(app) as client:
-        response = client.post(
-            "/api/v1/telemetry",
-            json=payload,
-        )
+    response = await client.post(
+        "/api/v1/telemetry",
+        json=payload,
+    )
 
-        assert response.status_code == 422
+    assert response.status_code == 422
 
 
-def test_telemetry_status():
-    with TestClient(app) as client:
-        response = client.get("/api/v1/telemetry/status")
+@pytest.mark.anyio
+async def test_telemetry_status(client: AsyncClient):
+    response = await client.get("/api/v1/telemetry/status")
 
-        assert response.status_code == 200
+    assert response.status_code == 200
 
-        data = response.json()
+    data = response.json()
 
-        assert data["worker_running"] is True
-        assert data["queue_capacity"] == 1000
-        assert data["queue_size"] == 0
+    assert data["worker_running"] is True
+    assert data["queue_capacity"] == 1000
+    assert data["queue_size"] == 0

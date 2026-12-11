@@ -1,52 +1,62 @@
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 
 import pytest
-from sqlalchemy import create_engine, text
+from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import selectinload
 
-from board.db.database import TelemetryBase, engine
+from board.db.database import TelemetryBase
 from board.db.models import Experiment, MetricFloat, Run
 
 
 @pytest.fixture
-def db_session() -> Generator[Session]:
-    # In-memory db
-    test_engine = create_engine("sqlite:///:memory:")
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@pytest.fixture
+async def db_session() -> AsyncGenerator[AsyncSession]:
+    # Use in-memory db
+    test_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
 
     # SQLite does not enforce foreign keys by default.
     from sqlalchemy import event
 
-    @event.listens_for(test_engine, "connect")
+    @event.listens_for(test_engine.sync_engine, "connect")
     def enable_foreign_keys(dbapi_connection, connection_record):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.close()
 
-    TelemetryBase.metadata.create_all(test_engine)
-
-    TestSession = sessionmaker(bind=test_engine)
-
     try:
-        with TestSession() as session:
+        async with test_engine.begin() as conn:
+            await conn.run_sync(TelemetryBase.metadata.create_all)
+
+        test_session_factory = async_sessionmaker(
+            bind=test_engine, expire_on_commit=False
+        )
+
+        async with test_session_factory() as session:
             yield session
     finally:
-        test_engine.dispose()
+        await test_engine.dispose()
 
 
-def test_check_dev_db_connectivity():
-    with engine.connect() as connection:
-        result = connection.execute(text("SELECT 1"))
-        assert result.scalar_one() == 1
+@pytest.mark.anyio
+async def test_check_dev_db_connectivity(db_session: AsyncSession):
+    result = await db_session.execute(text("SELECT 1"))
+    assert result.scalar_one() == 1
 
 
-def test_create_experiment(db_session: Session):
+@pytest.mark.anyio
+async def test_create_experiment(db_session: AsyncSession):
     experiment = Experiment(
         id=1, name="Test experiment", description="Cool description"
     )
 
     db_session.add(experiment)
-    db_session.commit()
+    await db_session.commit()
 
     assert experiment.id == 1
     assert experiment.name == "Test experiment"
@@ -54,29 +64,32 @@ def test_create_experiment(db_session: Session):
     assert experiment.created_at is not None
 
 
-def test_create_experiment_without_description(db_session: Session):
+@pytest.mark.anyio
+async def test_create_experiment_without_description(db_session: AsyncSession):
     """Checks if nullable works"""
     experiment = Experiment(id=2, name="Test experiment")
 
     db_session.add(experiment)
-    db_session.commit()
+    await db_session.commit()
 
     assert experiment.description is None
 
 
-def test_create_experiment_without_id(db_session: Session):
+@pytest.mark.anyio
+async def test_create_experiment_without_id(db_session: AsyncSession):
     experiment = Experiment(name="Test experiment")
 
     db_session.add(experiment)
-    db_session.flush()
+    await db_session.flush()
 
     assert experiment.id is not None
 
 
-def test_create_runs(db_session: Session):
+@pytest.mark.anyio
+async def test_create_runs(db_session: AsyncSession):
     experiment = Experiment(id=1, name="Test experiment")
     db_session.add(experiment)
-    db_session.flush()
+    await db_session.flush()
 
     run = Run(
         experiment=experiment,
@@ -86,7 +99,7 @@ def test_create_runs(db_session: Session):
     )
 
     db_session.add(run)
-    db_session.commit()
+    await db_session.commit()
 
     assert run.id is not None and hasattr(run.id, "hex")
     assert run.name == "First run"
@@ -98,7 +111,8 @@ def test_create_runs(db_session: Session):
     assert run.experiment is experiment
 
 
-def test_experiment_has_multiple_runs(db_session: Session):
+@pytest.mark.anyio
+async def test_experiment_has_multiple_runs(db_session: AsyncSession):
     experiment = Experiment(id=1, name="Test experiment")
 
     experiment.runs = [
@@ -107,7 +121,7 @@ def test_experiment_has_multiple_runs(db_session: Session):
     ]
 
     db_session.add(experiment)
-    db_session.commit()
+    await db_session.commit()
 
     assert len(experiment.runs) == 2
     assert experiment.runs[0].experiment is experiment
@@ -116,13 +130,14 @@ def test_experiment_has_multiple_runs(db_session: Session):
     assert experiment.runs[1].experiment_id is experiment.id
 
 
-def test_run_requires_existing_experiment(db_session: Session):
+@pytest.mark.anyio
+async def test_run_requires_existing_experiment(db_session: AsyncSession):
     run = Run(experiment_id=999, name="Test run", model_name="transformer")
 
     db_session.add(run)
 
     with pytest.raises(IntegrityError):
-        db_session.flush()
+        await db_session.flush()
 
 
 def test_experiment_column_is_timezone_aware():
@@ -139,7 +154,8 @@ def test_run_columns_are_timezone_aware():
     assert columns.finished_at.type.timezone is True
 
 
-def test_metricfloat_rejects_empty_name(db_session: Session):
+@pytest.mark.anyio
+async def test_metricfloat_rejects_empty_name(db_session: AsyncSession):
     """Check CHECK length(name) > 0 constraint works"""
     experiment = Experiment(name="Test experiment")
     run = Run(name="Run 1", model_name="transformer")
@@ -150,10 +166,11 @@ def test_metricfloat_rejects_empty_name(db_session: Session):
 
     db_session.add(experiment)
     with pytest.raises(IntegrityError):
-        db_session.flush()
+        await db_session.flush()
 
 
-def test_metricfloat_rejects_negative_step(db_session: Session):
+@pytest.mark.anyio
+async def test_metricfloat_rejects_negative_step(db_session: AsyncSession):
     """Check CHECK step >= 0 constraint works"""
     experiment = Experiment(name="Test experiment")
     run = Run(name="Run 1", model_name="transformer")
@@ -164,7 +181,7 @@ def test_metricfloat_rejects_negative_step(db_session: Session):
 
     db_session.add(experiment)
     with pytest.raises(IntegrityError):
-        db_session.flush()
+        await db_session.flush()
 
 
 def test_create_multiple_metricfloat():
@@ -188,7 +205,8 @@ def test_create_multiple_metricfloat():
     assert metric2.run.experiment.name == "Test experiment"
 
 
-def test_persistance(db_session: Session):
+@pytest.mark.anyio
+async def test_persistance(db_session: AsyncSession):
     """
     Test persistance and that sqlalchemy loads ORM correctly
     In particular we hope to see that relationships are persisted
@@ -203,10 +221,11 @@ def test_persistance(db_session: Session):
     run.metrics.append(metric2)
 
     db_session.add(experiment)
-    db_session.commit()
+    await db_session.commit()
     db_session.expire_all()
 
-    loaded_run = db_session.query(Run).one()
+    stmt = select(Run).options(selectinload(Run.metrics))
+    loaded_run = (await db_session.execute(stmt)).scalar_one()
 
     assert len(loaded_run.metrics) == 2
 

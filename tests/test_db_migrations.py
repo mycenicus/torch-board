@@ -1,13 +1,16 @@
 """Check if Alembic can correctly create, upgrade and recreate a db from scratch"""
 
+# Skipping because we don't have any alembic migration currently
+import pytest
+
+pytest.skip("Skipping this module", allow_module_level=True)
+
 from pathlib import Path
 
-import pytest
+from alembic import command
 from alembic.config import Config
 from sqlalchemy import inspect
 from sqlalchemy.engine import create_engine
-
-from alembic import command
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"

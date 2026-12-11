@@ -1,3 +1,9 @@
+# /// script
+# requires-python = ">=3.14"
+# dependencies = [
+#     "numpy>=2.5.5",
+# ]
+# ///
 import argparse
 import json
 import time

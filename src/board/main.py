@@ -17,7 +17,7 @@ from fastapi import (
 )
 from pydantic import ValidationError
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from board.api.schemas import (
     ExperimentRequest,
@@ -26,7 +26,7 @@ from board.api.schemas import (
     RunRequest,
     RunResponse,
 )
-from board.db.database import IS_IN_MEMORY_DB, SessionLocal, get_db
+from board.db.database import IS_IN_MEMORY_DB, AsyncSessionLocal, get_db
 from board.db.models import Experiment, MetricFloat, Run
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.processor import process_telemetry_message
@@ -47,14 +47,15 @@ async def lifespan(app: FastAPI):
     if IS_IN_MEMORY_DB:
         from board.db.database import TelemetryBase, engine
 
-        database_keepalive = engine.connect()
+        database_keepalive = await engine.connect()
         try:
-            TelemetryBase.metadata.create_all(engine)
+            async with engine.begin() as conn:
+                await conn.run_sync(TelemetryBase.metadata.create_all)
         except Exception:
-            database_keepalive.close()
+            await database_keepalive.close()
             raise
 
-    session_factory = getattr(app.state, "session_factory", SessionLocal)
+    session_factory = getattr(app.state, "session_factory", AsyncSessionLocal)
     ws_connection_manager = WebSocketsManager()
     app.state.ws_connection_manager = ws_connection_manager
 
@@ -78,11 +79,11 @@ async def lifespan(app: FastAPI):
         await worker.stop(timeout=10.0)
         await ws_connection_manager.close_all()
         if database_keepalive is not None:
-            database_keepalive.close()
+            await database_keepalive.close()
         logger.info("Application stopped")
 
 
-SessionDep = Annotated[Session, Depends(get_db)]
+SessionDep = Annotated[AsyncSession, Depends(get_db)]
 
 app = FastAPI(lifespan=lifespan)
 
@@ -142,9 +143,11 @@ async def telemetry_status(request: Request):
     "/api/v1/experiments",
     response_model=ExperimentResponse,
     status_code=status.HTTP_201_CREATED,
-)  # TODO: async
-def create_experiment(request: ExperimentRequest, session: SessionDep) -> Experiment:
-    with session.begin():
+)
+async def create_experiment(
+    request: ExperimentRequest, session: SessionDep
+) -> Experiment:
+    async with session.begin():
         experiment = Experiment(name=request.name, description=request.description)
         session.add(experiment)
 
@@ -155,10 +158,12 @@ def create_experiment(request: ExperimentRequest, session: SessionDep) -> Experi
     "/api/v1/experiments/{experiment_id}/runs",
     response_model=RunResponse,
     status_code=status.HTTP_201_CREATED,
-)  # TODO: async
-def create_run(experiment_id: int, request: RunRequest, session: SessionDep) -> Run:
-    with session.begin():
-        experiment = session.get(Experiment, experiment_id)
+)
+async def create_run(
+    experiment_id: int, request: RunRequest, session: SessionDep
+) -> Run:
+    async with session.begin():
+        experiment = await session.get(Experiment, experiment_id)
 
         if experiment is None:  # this exception will rollback transaction
             raise HTTPException(
@@ -176,14 +181,15 @@ def create_run(experiment_id: int, request: RunRequest, session: SessionDep) -> 
 
 
 @app.get("/api/v1/experiments", response_model=list[ExperimentResponse])
-def get_experiments(session: SessionDep) -> list[Experiment]:
+async def get_experiments(session: SessionDep) -> list[Experiment]:
     statement = select(Experiment).order_by(Experiment.created_at.desc())
-    return list(session.scalars(statement).all())
+    result = await session.scalars(statement)
+    return list(result.all())
 
 
 @app.get("/api/v1/experiments/{experiment_id}", response_model=ExperimentResponse)
-def get_experiment(experiment_id: int, session: SessionDep) -> Experiment:
-    experiment = session.get(Experiment, experiment_id)
+async def get_experiment(experiment_id: int, session: SessionDep) -> Experiment:
+    experiment = await session.get(Experiment, experiment_id)
     if experiment is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Experiment not found"
@@ -192,8 +198,8 @@ def get_experiment(experiment_id: int, session: SessionDep) -> Experiment:
 
 
 @app.get("/api/v1/experiments/{experiment_id}/runs", response_model=list[RunResponse])
-def get_experiment_runs(experiment_id: int, session: SessionDep) -> list[Run]:
-    experiment = session.get(Experiment, experiment_id)
+async def get_experiment_runs(experiment_id: int, session: SessionDep) -> list[Run]:
+    experiment = await session.get(Experiment, experiment_id)
     if experiment is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -205,12 +211,13 @@ def get_experiment_runs(experiment_id: int, session: SessionDep) -> list[Run]:
         .where(Run.experiment_id == experiment_id)
         .order_by(Run.created_at.desc())
     )
-    return list(session.scalars(statement).all())
+    result = await session.scalars(statement)
+    return list(result.all())
 
 
 @app.get("/api/v1/runs/{run_id}", response_model=RunResponse)
-def get_run(run_id: UUID, session: SessionDep) -> Run:
-    run = session.get(Run, run_id)
+async def get_run(run_id: UUID, session: SessionDep) -> Run:
+    run = await session.get(Run, run_id)
     if run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found"
@@ -219,13 +226,13 @@ def get_run(run_id: UUID, session: SessionDep) -> Run:
 
 
 @app.get("/api/v1/runs/{run_id}/metrics", response_model=list[MetricFloatResponse])
-def get_run_metrics(
+async def get_run_metrics(
     run_id: UUID,
     session: SessionDep,
     after_id: Annotated[int | None, Query(ge=0)] = None,
     limit: Annotated[int, Query(ge=1, le=5000)] = 500,
 ) -> list[MetricFloat]:
-    run = session.get(Run, run_id)
+    run = await session.get(Run, run_id)
     if run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found"
@@ -241,7 +248,8 @@ def get_run_metrics(
             .order_by(MetricFloat.id.asc())
             .limit(limit)
         )
-    return list(session.scalars(statement).all())
+    result = await session.scalars(statement)
+    return list(result.all())
 
 
 @app.websocket("/ws/runs/{run_id}")
@@ -249,8 +257,8 @@ async def run_metrics_websocket(
     websocket: WebSocket, run_id: UUID, session: SessionDep
 ) -> None:
     # db session waits until endpoint closes, but websocket can exist all application lifespan
-    run_exists = session.get(Run, run_id) is not None
-    session.close()
+    run_exists = await session.get(Run, run_id) is not None
+    await session.close()
 
     if not run_exists:
         await websocket.close(code=1008)

@@ -8,81 +8,89 @@ E2E tests
 
 import asyncio
 import time
-from collections.abc import Generator
+from collections.abc import AsyncGenerator
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi import WebSocketDisconnect
-from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event
-from sqlalchemy.orm import Session, sessionmaker
-from sqlalchemy.pool import StaticPool
+from httpx2 import ASGITransport, AsyncClient
+from sqlalchemy import event
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from board import main
 from board.db.database import TelemetryBase, get_db
 from board.db.models import Experiment, Run
-from board.main import app, run_metrics_websocket
 from board.telemetry.connections import WebSocketsManager
 
 
 @pytest.fixture
-def test_session_factory() -> Generator[sessionmaker[Session]]:
-    engine = create_engine(
-        "sqlite://",
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+# Each test creates it's own db with async connection
+@pytest.fixture
+async def test_session_factory(
+    tmp_path: Path,
+) -> AsyncGenerator[async_sessionmaker[AsyncSession]]:
+    engine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'telemetry.db'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
 
-    @event.listens_for(engine, "connect")
-    def enable_foreign_keys(connection: Any, record: Any) -> None:
+    @event.listens_for(engine.sync_engine, "connect")
+    def enable_foreign_keys(connection, _record):
         cursor = connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
-    TelemetryBase.metadata.create_all(engine)
-    factory = sessionmaker(bind=engine)
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON")
+        finally:
+            cursor.close()
 
     try:
-        yield factory
+        async with engine.begin() as conn:
+            await conn.run_sync(TelemetryBase.metadata.create_all)
+
+        yield async_sessionmaker(bind=engine, expire_on_commit=False)
     finally:
-        engine.dispose()
+        await engine.dispose()
 
 
 @pytest.fixture
-def client(
-    test_session_factory: sessionmaker[Session],
-) -> Generator[TestClient]:
-    original_overrides = app.dependency_overrides.copy()
-    had_original_factory = hasattr(app.state, "session_factory")
-    original_factory = getattr(app.state, "session_factory", None)
-
-    app.state.session_factory = test_session_factory
-
-    def override_get_db() -> Generator[Session]:
-        with test_session_factory() as session:
+async def client(
+    monkeypatch: pytest.MonkeyPatch,
+    test_session_factory: async_sessionmaker[AsyncSession],
+) -> AsyncGenerator[AsyncClient]:
+    async def override_get_db() -> AsyncGenerator[AsyncSession]:
+        async with test_session_factory() as session:
             yield session
 
+    app = main.app
     app.dependency_overrides[get_db] = override_get_db
 
+    monkeypatch.setattr(
+        app.state, "session_factory", test_session_factory, raising=False
+    )
+
     try:
-        with TestClient(app) as test_client:
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as test_client,
+        ):
             yield test_client
     finally:
         app.dependency_overrides.clear()
-        app.dependency_overrides.update(original_overrides)
-
-        if had_original_factory:
-            app.state.session_factory = original_factory
-        else:
-            del app.state.session_factory
 
 
-def create_run(
-    session_factory: sessionmaker[Session],
+async def create_run(
+    session_factory: async_sessionmaker[AsyncSession],
 ) -> UUID:
-    with session_factory.begin() as session:
+    async with session_factory.begin() as session:
         experiment = Experiment(name="E2E experiment")
         run = Run(
             experiment=experiment,
@@ -90,14 +98,14 @@ def create_run(
             model_name="ResNet18",
         )
         session.add(run)
-        session.flush()
+        await session.flush()
 
         run_id = run.id
 
     return run_id
 
 
-def make_message(
+async def make_message(
     run_id: UUID,
     event_type: str,
     payload: dict[str, Any],
@@ -118,8 +126,9 @@ def make_message(
     }
 
 
-def wait_for_metrics(
-    client: TestClient,
+@pytest.mark.anyio
+async def wait_for_metrics(
+    client: AsyncClient,
     run_id: UUID,
     expected_count: int,
     timeout: float = 5.0,
@@ -127,7 +136,7 @@ def wait_for_metrics(
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
-        response = client.get(f"/api/v1/runs/{run_id}/metrics")
+        response = await client.get(f"/api/v1/runs/{run_id}/metrics")
 
         if response.status_code == 200:
             metrics = response.json()
@@ -135,15 +144,16 @@ def wait_for_metrics(
             if len(metrics) == expected_count:
                 return metrics
 
-        time.sleep(0.02)
+        await asyncio.sleep(0.02)
 
     pytest.fail(
         f"Expected {expected_count} metrics for run {run_id} within {timeout} seconds"
     )
 
 
-def wait_for_run_status(
-    client: TestClient,
+@pytest.mark.anyio
+async def wait_for_run_status(
+    client: AsyncClient,
     run_id: UUID,
     expected_status: str,
     timeout: float = 5.0,
@@ -151,7 +161,7 @@ def wait_for_run_status(
     deadline = time.monotonic() + timeout
 
     while time.monotonic() < deadline:
-        response = client.get(f"/api/v1/runs/{run_id}")
+        response = await client.get(f"/api/v1/runs/{run_id}")
 
         if response.status_code == 200:
             run = response.json()
@@ -159,7 +169,7 @@ def wait_for_run_status(
             if run["status"] == expected_status:
                 return run
 
-        time.sleep(0.02)
+        await asyncio.sleep(0.02)
 
     pytest.fail(
         f"Run {run_id} did not reach status {expected_status!r} "
@@ -167,8 +177,9 @@ def wait_for_run_status(
     )
 
 
-def test_websocket_rejects_unknown_run(
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_websocket_rejects_unknown_run(
+    test_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
     class FakeWebSocket:
         app = SimpleNamespace(
@@ -181,18 +192,17 @@ def test_websocket_rejects_unknown_run(
 
     websocket = FakeWebSocket()
     session = test_session_factory()
-    asyncio.run(
-        # pyrefly: ignore[bad-argument-type]
-        run_metrics_websocket(websocket, uuid4(), session)  # pyright: ignore[reportArgumentType]
-    )
+    # pyrefly: ignore[bad-argument-type]
+    await main.run_metrics_websocket(websocket, uuid4(), session)  # pyright: ignore[reportArgumentType]
 
     assert websocket.close_code == 1008
 
 
-def test_websocket_accepts_existing_run_and_unregisters_on_disconnect(
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_websocket_accepts_existing_run_and_unregisters_on_disconnect(
+    test_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    run_id = create_run(test_session_factory)
+    run_id = await create_run(test_session_factory)
     manager = WebSocketsManager()
 
     class FakeWebSocket:
@@ -221,23 +231,24 @@ def test_websocket_accepts_existing_run_and_unregisters_on_disconnect(
 
     async def exercise_route() -> None:
         # pyrefly: ignore[bad-argument-type]
-        await run_metrics_websocket(websocket, run_id, session)  # pyright: ignore[reportArgumentType]
+        await main.run_metrics_websocket(websocket, run_id, session)  # pyright: ignore[reportArgumentType]
         await manager.close_all()
 
-    asyncio.run(exercise_route())
+    await exercise_route()
 
     assert websocket.accepted
     assert run_id not in manager._clients
 
 
-def test_metrics_persisted_through_telemetry_api(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_metrics_persisted_through_telemetry_api(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    run_id = create_run(test_session_factory)
+    run_id = await create_run(test_session_factory)
     timestamp = datetime(2032, 11, 16, 10, 0, tzinfo=UTC)
 
-    message = make_message(
+    message = await make_message(
         run_id=run_id,
         event_type="metrics.batch",
         timestamp=timestamp,
@@ -250,12 +261,12 @@ def test_metrics_persisted_through_telemetry_api(
         },
     )
 
-    response = client.post("/api/v1/telemetry", json=message)
+    response = await client.post("/api/v1/telemetry", json=message)
 
     assert response.status_code == 202
     assert response.json()["status"] == "accepted"
 
-    metrics = wait_for_metrics(client, run_id, expected_count=2)
+    metrics = await wait_for_metrics(client, run_id, expected_count=2)
 
     assert {metric["name"] for metric in metrics} == {"loss", "accuracy"}
 
@@ -273,15 +284,16 @@ def test_metrics_persisted_through_telemetry_api(
         assert recorded_at == timestamp.replace(tzinfo=None)
 
 
-def test_run_lifecycle_persisted_through_telemetry_api(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_run_lifecycle_persisted_through_telemetry_api(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    run_id = create_run(test_session_factory)
+    run_id = await create_run(test_session_factory)
 
     started_at = datetime(2032, 11, 16, 10, 0, tzinfo=UTC)
 
-    start_message = make_message(
+    start_message = await make_message(
         run_id=run_id,
         event_type="run.status",
         timestamp=started_at,
@@ -289,11 +301,11 @@ def test_run_lifecycle_persisted_through_telemetry_api(
         payload={"status": "running"},
     )
 
-    response = client.post("/api/v1/telemetry", json=start_message)
+    response = await client.post("/api/v1/telemetry", json=start_message)
 
     assert response.status_code == 202
 
-    run = wait_for_run_status(client, run_id, "running")
+    run = await wait_for_run_status(client, run_id, "running")
 
     actual_started_at = datetime.fromisoformat(run["started_at"])
     assert actual_started_at == started_at.replace(tzinfo=None)
@@ -301,7 +313,7 @@ def test_run_lifecycle_persisted_through_telemetry_api(
 
     finished_at = datetime(2032, 11, 16, 10, 30, tzinfo=UTC)
 
-    finish_message = make_message(
+    finish_message = await make_message(
         run_id=run_id,
         event_type="run.status",
         timestamp=finished_at,
@@ -309,11 +321,11 @@ def test_run_lifecycle_persisted_through_telemetry_api(
         payload={"status": "completed"},
     )
 
-    response = client.post("/api/v1/telemetry", json=finish_message)
+    response = await client.post("/api/v1/telemetry", json=finish_message)
 
     assert response.status_code == 202
 
-    run = wait_for_run_status(client, run_id, "completed")
+    run = await wait_for_run_status(client, run_id, "completed")
 
     actual_finished_at = datetime.fromisoformat(run["finished_at"])
 
@@ -321,21 +333,22 @@ def test_run_lifecycle_persisted_through_telemetry_api(
     assert actual_finished_at == finished_at.replace(tzinfo=None)
 
 
-def test_worker_survives_processing_errors_and_unsupported_events(
-    client: TestClient,
-    test_session_factory: sessionmaker[Session],
+@pytest.mark.anyio
+async def test_worker_survives_processing_errors_and_unsupported_events(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    run_id = create_run(test_session_factory)
+    run_id = await create_run(test_session_factory)
 
     # First, send an event referencing a nonexistent run.
-    invalid_run_message = make_message(
+    invalid_run_message = await make_message(
         run_id=uuid4(),
         event_type="run.status",
         timestamp=datetime.now(UTC),
         payload={"status": "running"},
     )
 
-    response = client.post(
+    response = await client.post(
         "/api/v1/telemetry",
         json=invalid_run_message,
     )
@@ -343,7 +356,7 @@ def test_worker_survives_processing_errors_and_unsupported_events(
     assert response.status_code == 202
 
     # Then send an event type this server does not support.
-    unsupported_message = make_message(
+    unsupported_message = await make_message(
         run_id=run_id,
         event_type="future.event",
         timestamp=datetime.now(UTC),
@@ -351,7 +364,7 @@ def test_worker_survives_processing_errors_and_unsupported_events(
         sequence=2,
     )
 
-    response = client.post(
+    response = await client.post(
         "/api/v1/telemetry",
         json=unsupported_message,
     )
@@ -360,7 +373,7 @@ def test_worker_survives_processing_errors_and_unsupported_events(
 
     # Finally, send a valid message. If the worker survived both previous
     # messages, these metrics will eventually be available.
-    valid_message = make_message(
+    valid_message = await make_message(
         run_id=run_id,
         event_type="metrics.batch",
         timestamp=datetime.now(UTC),
@@ -371,16 +384,16 @@ def test_worker_survives_processing_errors_and_unsupported_events(
         sequence=3,
     )
 
-    response = client.post("/api/v1/telemetry", json=valid_message)
+    response = await client.post("/api/v1/telemetry", json=valid_message)
 
     assert response.status_code == 202
 
-    metrics = wait_for_metrics(client, run_id, expected_count=1)
+    metrics = await wait_for_metrics(client, run_id, expected_count=1)
 
     assert metrics[0]["name"] == "loss"
     assert metrics[0]["value"] == pytest.approx(0.5)
 
-    status_response = client.get("/api/v1/telemetry/status")
+    status_response = await client.get("/api/v1/telemetry/status")
 
     assert status_response.status_code == 200
     assert status_response.json()["worker_running"] is True
