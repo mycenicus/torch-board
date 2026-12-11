@@ -5,6 +5,7 @@ from uuid import uuid4
 import pytest
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import inspect, select
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
 
@@ -61,6 +62,29 @@ def configure_database(monkeypatch: pytest.MonkeyPatch, url: str) -> AsyncEngine
 )
 def test_correct_in_memory_url_parsing(db_url: str):
     assert database.is_in_memory_sqlite_url(db_url)
+
+
+@pytest.mark.parametrize("driver", ["sqlite", "sqlite+pysqlite"])
+@pytest.mark.parametrize(
+    "location",
+    [
+        "/tmp/existing.db?timeout=12",
+        "relative.db?timeout=12",
+        "file:/tmp/existing%20run.db?uri=true&mode=rw&cache=private",
+    ],
+)
+def test_legacy_sqlite_file_url_keeps_path_and_options(driver: str, location: str):
+    original = f"{driver}:///{location}"
+    normalized = make_url(database.normalize_database_url(original))
+
+    assert normalized.drivername == "sqlite+aiosqlite"
+    assert normalized.database == make_url(original).database
+    assert normalized.query == make_url(original).query
+
+
+def test_explicit_async_database_url_is_unchanged():
+    url = "sqlite+aiosqlite:///file:/tmp/existing.db?uri=true&mode=rw"
+    assert database.normalize_database_url(url) == url
 
 
 @pytest.mark.parametrize(

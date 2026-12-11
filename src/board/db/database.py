@@ -44,12 +44,24 @@ def is_in_memory_sqlite_url(database_url: str | URL) -> bool:
     return is_sqlite_uri and is_memory_uri
 
 
+def normalize_database_url(database_url: str):
+    """Use the async driver for SQLite URLs."""
+    url = make_url(database_url)
+    if url.drivername in {"sqlite", "sqlite+pysqlite"}:
+        return url.set(drivername="sqlite+aiosqlite").render_as_string(
+            hide_password=False
+        )
+    return database_url
+
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DATABASE_DIR = PROJECT_ROOT / "data"
 DEFAULT_DATABASE_URL = f"sqlite+aiosqlite:///{DATABASE_DIR / 'training_monitor.db'}"
 
 
-DATABASE_URL = os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+DATABASE_URL = normalize_database_url(
+    os.environ.get("DATABASE_URL", DEFAULT_DATABASE_URL)
+)
 IS_IN_MEMORY_DB = is_in_memory_sqlite_url(DATABASE_URL)
 ENGINE_DATABASE_URL = DATABASE_URL
 

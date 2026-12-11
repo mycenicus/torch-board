@@ -1,12 +1,12 @@
 import asyncio
 from logging.config import fileConfig
 
-from sqlalchemy import Connection, engine_from_config, pool
+from sqlalchemy import Connection, pool
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 from board.db import models as _models
-from board.db.database import DATABASE_URL, TelemetryBase
+from board.db.database import DATABASE_URL, TelemetryBase, normalize_database_url
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -17,6 +17,13 @@ if not config.get_main_option("sqlalchemy.url"):
     config.set_main_option(
         "sqlalchemy.url",
         DATABASE_URL.replace("%", "%%")
+    )
+configured_url = config.get_main_option("sqlalchemy.url")
+database_url = normalize_database_url(configured_url) if configured_url else DATABASE_URL
+if database_url != configured_url:
+    config.set_main_option(
+        "sqlalchemy.url",
+        database_url.replace("%", "%%")
     )
 
 # Interpret the config file for Python logging.
