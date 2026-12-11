@@ -6,7 +6,7 @@ import type { MetricFloat, Run } from "../../api/runs";
 import { jsonResponse } from "../../test/mockResponse";
 import { renderApp } from "../../test/renderApp";
 
-vi.mock("../runs/ComparisonChart", () => ({
+vi.mock("../../features/runs/ComparisonChart", () => ({
   ComparisonChart: ({ histories, metricName }: { histories: Array<{ run: { id: string } }>; metricName: string }) => (
     <div aria-label={`${metricName} comparison chart`} data-run-count={histories.length} />
   ),
