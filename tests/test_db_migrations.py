@@ -1,16 +1,12 @@
 """Check if Alembic can correctly create, upgrade and recreate a db from scratch"""
 
-# Skipping because we don't have any alembic migration currently
-import pytest
-
-pytest.skip("Skipping this module", allow_module_level=True)
-
 from pathlib import Path
 
+import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect
-from sqlalchemy.engine import create_engine
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import create_engine, make_url
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
@@ -45,7 +41,7 @@ def get_table_names(config: Config) -> set[str]:
     if not url:
         raise RuntimeError("Database URL is not set in the config")
 
-    engine = create_engine(url)
+    engine = create_engine(make_url(url).set(drivername="sqlite+pysqlite"))
 
     try:
         return set(inspect(engine).get_table_names())
@@ -69,7 +65,7 @@ def test_upgrade_creates_correct_schema(alembic_config: Config):
     url = alembic_config.get_main_option("sqlalchemy.url")
     if not url:
         raise RuntimeError("Database URL is not set in the config")
-    engine = create_engine(url)
+    engine = create_engine(make_url(url).set(drivername="sqlite+pysqlite"))
 
     try:
         inspector = inspect(engine)
@@ -137,3 +133,47 @@ def test_no_pending_migrations(alembic_config: Config):
     # Fails if Alembic detects model changes not represented
     # in the existing migration files.
     command.check(alembic_config)
+
+
+def test_upgrade_preserves_existing_metric_rows(alembic_config: Config) -> None:
+    command.upgrade(alembic_config, "97ac57b0b5da")
+    url = alembic_config.get_main_option("sqlalchemy.url")
+    assert url
+    engine = create_engine(make_url(url).set(drivername="sqlite+pysqlite"))
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO experiment (id, name, created_at) VALUES (1, 'old', CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO run (id, experiment_id, name, model_name, status, created_at) "
+                    "VALUES ('00000000000000000000000000000001', 1, 'old', 'model', 'pending', CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO metric (id, run_id, name, value, step, recorded_at) "
+                    "SELECT 9, id, 'loss', 0.5, 1, CURRENT_TIMESTAMP FROM run "
+                    "UNION ALL SELECT 10, id, 'loss', :infinity, 2, CURRENT_TIMESTAMP FROM run"
+                ),
+                {"infinity": float("inf")},
+            )
+
+        command.upgrade(alembic_config, "head")
+        with engine.begin() as conn:
+            assert conn.execute(
+                text("SELECT id, value, nonfinite FROM metric ORDER BY id")
+            ).all() == [(9, 0.5, 0), (10, None, 2)]
+            conn.execute(text("DELETE FROM metric WHERE id = 10"))
+            new_id = conn.execute(
+                text(
+                    "INSERT INTO metric (run_id, name, value, step, recorded_at) "
+                    "SELECT id, 'loss', 0.2, 3, CURRENT_TIMESTAMP FROM run RETURNING id"
+                )
+            ).scalar_one()
+            assert new_id > 10
+    finally:
+        engine.dispose()
