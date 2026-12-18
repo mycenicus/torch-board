@@ -1,12 +1,21 @@
 import os
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, override
 from uuid import uuid4
 
+from sqlalchemy import Dialect, event
 from sqlalchemy.engine import URL, make_url
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy.pool import AsyncAdaptedQueuePool
+from sqlalchemy.types import DateTime, TypeDecorator
 
 
 # Clanker discovered that uri=true is not the only possibility in sqlalchemy
@@ -68,6 +77,8 @@ ENGINE_DATABASE_URL = DATABASE_URL
 
 engine_options: dict[str, object] = {
     # "echo": True,
+    "pool_size": 5,
+    "max_overflow": 10,
     "pool_pre_ping": True,
     "pool_recycle": 3600,
 }
@@ -85,7 +96,39 @@ else:
     DATABASE_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def configure_sqlite_engine_runtime(target: AsyncEngine, *, file_backed: bool) -> None:
+    """
+    Enforce foreign keys and let file-backed readers overlap writes in WAL mode.
+
+    1. journal_mode=WAL: Turn on WAL mode
+    2. foreign_keys: Turn on foreign keys
+    3. busy_timeout: Wait for 5 seconds when write is blocked, instead of immediately database is locked
+    4. temp_store=MEMORY: keep temporary tables and indexes in memory
+    5. cache_size=-64000: allocate 64MB for page cache
+    6. journal_size_limit=67108864: 64MB hard cap for WAL log
+    7. mmap_size=134217728: 128MB for mmap
+    """
+
+    @event.listens_for(target.sync_engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection: Any, _record: Any) -> None:  # pyright: ignore[reportExplicitAny, reportAny]
+        cursor = dbapi_connection.cursor()  # pyright: ignore[reportAny]
+        try:
+            cursor.execute("PRAGMA foreign_keys=ON;")  # pyright: ignore[reportAny]
+            cursor.execute("PRAGMA busy_timeout=5000;")  # pyright: ignore[reportAny]
+            cursor.execute("PRAGMA temp_store=MEMORY;")  # pyright: ignore[reportAny]
+            cursor.execute("PRAGMA cache_size=-64000;")  # pyright: ignore[reportAny]
+            cursor.execute("PRAGMA journal_size_limit=67108864")  # pyright: ignore[reportAny]
+            cursor.execute("PRAGMA mmap_size=134217728")  # pyright: ignore[reportAny]
+            if file_backed:
+                cursor.execute("PRAGMA journal_mode=WAL")  # pyright: ignore[reportAny]
+        finally:
+            cursor.close()  # pyright: ignore[reportAny]
+
+
 engine = create_async_engine(ENGINE_DATABASE_URL, **engine_options)
+
+if engine.dialect.name == "sqlite":
+    configure_sqlite_engine_runtime(engine, file_backed=not IS_IN_MEMORY_DB)
 
 AsyncSessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False)
 
@@ -100,3 +143,32 @@ async def get_db() -> AsyncGenerator[AsyncSession]:
             yield session
         finally:
             await session.close()
+
+
+class TZDateTime(TypeDecorator[datetime]):
+    """Store naive UTC and return an explicit UTC offset on reads."""
+
+    impl = DateTime
+    cache_ok = True
+
+    @override
+    def process_bind_param(
+        self, value: datetime | None, dialect: Dialect
+    ) -> datetime | None:
+        if value is not None:
+            if value.utcoffset() is None:
+                raise ValueError("TZDateTime requires a timezone-aware datetime")
+            value = value.astimezone(UTC).replace(tzinfo=None)
+        return value
+
+    @override
+    def process_result_value(
+        self, value: datetime | None, dialect: Dialect
+    ) -> datetime | None:
+        if value is not None:
+            value = (
+                value.replace(tzinfo=UTC)
+                if value.utcoffset() is None
+                else value.astimezone(UTC)
+            )
+        return value

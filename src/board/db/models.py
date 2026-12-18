@@ -2,21 +2,25 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, DateTime, Enum, ForeignKey, String
+from sqlalchemy import CheckConstraint, Enum, ForeignKey, SmallInteger, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from board.db.database import TelemetryBase
+from board.db.database import TelemetryBase, TZDateTime
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 class Experiment(TelemetryBase):
     __tablename__: str = "experiment"
 
     # fmt: off
-    id:          Mapped[int]       = mapped_column(primary_key=True)
-    name:        Mapped[str]       = mapped_column(String(length=30))
-    description: Mapped[str | None]
-    created_at:  Mapped[datetime]  = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
-    runs:        Mapped[list[Run]] = relationship(back_populates="experiment")
+    id:          Mapped[int]        = mapped_column(primary_key=True)
+    name:        Mapped[str]        = mapped_column(String(length=30))
+    description: Mapped[str | None] = mapped_column()
+    created_at:  Mapped[datetime]   = mapped_column(TZDateTime, default=utc_now)
+    runs:        Mapped[list[Run]]  = relationship(back_populates="experiment")
     # fmt: on
 
 
@@ -29,8 +33,8 @@ class Run(TelemetryBase):
     # fmt: off
     id:            Mapped[UUID]   = mapped_column(primary_key=True, default=uuid4)
     experiment_id: Mapped[int]    = mapped_column(ForeignKey("experiment.id"))
-    name:          Mapped[str]
-    model_name:    Mapped[str]
+    name:          Mapped[str]    = mapped_column()
+    model_name:    Mapped[str]    = mapped_column()
     status:        Mapped[Status] = mapped_column(
                                         Enum(
                                             "pending",
@@ -43,25 +47,47 @@ class Run(TelemetryBase):
                                         ),
                                         default="pending"
                                     )
-    created_at:    Mapped[datetime]          = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(UTC))
-    started_at:    Mapped[datetime | None]   = mapped_column(DateTime(timezone=True))
-    finished_at:   Mapped[datetime | None]   = mapped_column(DateTime(timezone=True))
+    created_at:    Mapped[datetime]          = mapped_column(TZDateTime, default=utc_now)
+    started_at:    Mapped[datetime | None]   = mapped_column(TZDateTime)
+    finished_at:   Mapped[datetime | None]   = mapped_column(TZDateTime)
     experiment:    Mapped[Experiment]        = relationship(back_populates = "runs")
     metrics:       Mapped[list[MetricFloat]] = relationship(back_populates="run")
     # fmt: on
 
 
+# `nonfinite` codes. SQLite stores NaN as NULL and JSON cannot encode NaN or
+# infinities, so the kind of non-finite value is stored explicitly and `value`
+# is NULL for those rows.
+NONFINITE_NONE = 0
+NONFINITE_NAN = 1
+NONFINITE_POS_INF = 2
+NONFINITE_NEG_INF = 3
+
+
 class MetricFloat(TelemetryBase):
-    """A row in a Run holding loss value, lr value or some other metric"""
+    """
+    A row in a Run holding loss value, lr value or some other metric
+
+    Allows infinities via nonfinite column
+    """
 
     __tablename__: str = "metric"
+    __table_args__ = (
+        CheckConstraint(
+            "(nonfinite = 0 AND value IS NOT NULL) "
+            "OR (nonfinite IN (1, 2, 3) AND value IS NULL)",
+            name="value_matches_nonfinite",
+        ),
+        {"sqlite_autoincrement": True},
+    )
 
     # fmt: off
-    id:          Mapped[int]      = mapped_column(primary_key=True)
-    run:         Mapped[Run]      = relationship(back_populates="metrics")
-    run_id:      Mapped[UUID]     = mapped_column(ForeignKey("run.id"))
-    name:        Mapped[str]      = mapped_column(CheckConstraint("length(name) > 0", name="name_not_empty")) # loss, lr, etc.
-    value:       Mapped[float]
-    step:        Mapped[int]      = mapped_column(CheckConstraint("step >= 0", name="step_positive"))
-    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default = lambda: datetime.now(UTC))
+    id:          Mapped[int]          = mapped_column(primary_key=True)
+    run:         Mapped[Run]          = relationship(back_populates="metrics")
+    run_id:      Mapped[UUID]         = mapped_column(ForeignKey("run.id"))
+    name:        Mapped[str]          = mapped_column(CheckConstraint("length(name) > 0", name="name_not_empty")) # loss, lr, etc.
+    value:       Mapped[float | None] = mapped_column()
+    nonfinite:   Mapped[int]          = mapped_column(SmallInteger, default=NONFINITE_NONE, server_default="0")
+    step:        Mapped[int]          = mapped_column(CheckConstraint("step >= 0", name="step_positive"))
+    recorded_at: Mapped[datetime]     = mapped_column(TZDateTime, default=utc_now)
     # fmt: off

@@ -5,6 +5,7 @@ from uuid import UUID
 from pydantic import ConfigDict, Field
 
 from board.telemetry.protocol import StrictModel
+from board.telemetry.schemas import MAX_METRIC_STEP, MetricName, MetricValue
 
 
 class ExperimentRequest(StrictModel):
@@ -27,9 +28,7 @@ class ExperimentResponse(StrictModel):
     id: int  # Created by DB
     name: str
     description: str | None
-    created_at: (
-        datetime  # Created by DB. SQLite doesn't support timezone-aware datetimes :(
-    )
+    created_at: datetime
 
 
 Status = Literal["pending", "running", "completed", "failed"]
@@ -57,7 +56,7 @@ class RunResponse(StrictModel):
     name: str
     model_name: str
     status: Status  # Created by DB
-    created_at: datetime  # Created by DB. Not timezone-aware
+    created_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
 
@@ -69,9 +68,18 @@ class MetricFloatRequest(StrictModel):
     POST /api/v1/runs/{run_id}/metrics
     """
 
-    name: str = Field(min_length=1, max_length=128)
-    value: float
-    step: int = Field(ge=0)
+    name: MetricName
+    value: MetricValue
+
+
+class RunMetricsRequest(StrictModel):
+    step: int = Field(ge=0, le=MAX_METRIC_STEP)
+    metrics: list[MetricFloatRequest] = Field(min_length=1, max_length=256)
+
+
+class RunMetricsCommited(StrictModel):
+    status: Literal["committed"] = "committed"
+    inserted: int
 
 
 class MetricFloatResponse(StrictModel):
@@ -85,6 +93,7 @@ class MetricFloatResponse(StrictModel):
     id: int  # Created by DB
     run_id: UUID  # Created by DB
     name: str
-    value: float
+    value: float | None
+    nonfinite: Literal[0, 1, 2, 3]
     step: int
-    recorded_at: datetime  # Created by DB. Not timezone-aware
+    recorded_at: datetime
