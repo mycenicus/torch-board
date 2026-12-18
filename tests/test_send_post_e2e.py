@@ -72,7 +72,7 @@ def test_telemetry_server_accepts_message(message: TelemetryMessage):
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             try:
-                response = requests.get(url=url, timeout=1)
+                response = requests.get(url=f"{url}/api/v1/telemetry/status", timeout=1)
                 if response.status_code == 200:
                     break
             except requests.ConnectionError:

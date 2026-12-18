@@ -5,7 +5,7 @@ import pytest
 from httpx2 import ASGITransport, AsyncClient
 
 from board import main
-from board.telemetry.protocol import TelemetryMessage
+from board.telemetry.worker import TelemetryItem
 
 
 @pytest.fixture
@@ -15,11 +15,13 @@ def anyio_backend() -> str:
 
 @pytest.fixture
 async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]:
-    async def ignore_persistence(_message: TelemetryMessage, **_kwargs: object) -> None:
+    async def ignore_persistence(
+        _messages: list[TelemetryItem], **_kwargs: object
+    ) -> None:
         pass
 
     # Startup captures the handler when it constructs the worker.
-    monkeypatch.setattr(main, "process_telemetry_message", ignore_persistence)
+    monkeypatch.setattr(main, "process_telemetry_messages", ignore_persistence)
 
     app = main.app
     async with (
@@ -102,5 +104,16 @@ async def test_telemetry_status(client: AsyncClient):
     data = response.json()
 
     assert data["worker_running"] is True
-    assert data["queue_capacity"] == 1000
+    assert data["queue_capacity"] == 10_000
     assert data["queue_size"] == 0
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("name", "step"), [("\0loss", 1), ("loss", 2**63)])
+async def test_rejects_metrics_that_cannot_be_stored(
+    client: AsyncClient, name: str, step: int
+):
+    payload = valid_message()
+    payload["payload"] = {"step": step, "metrics": [{"name": name, "value": 0.5}]}
+    response = await client.post("/api/v1/telemetry", json=payload)
+    assert response.status_code == 422

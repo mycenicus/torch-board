@@ -1,12 +1,14 @@
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import selectinload
 
-from board.db.database import TelemetryBase
+from board.db.database import TelemetryBase, configure_sqlite_engine_runtime
 from board.db.models import Experiment, MetricFloat, Run
 
 
@@ -20,14 +22,7 @@ async def db_session() -> AsyncGenerator[AsyncSession]:
     # Use in-memory db
     test_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
 
-    # SQLite does not enforce foreign keys by default.
-    from sqlalchemy import event
-
-    @event.listens_for(test_engine.sync_engine, "connect")
-    def enable_foreign_keys(dbapi_connection, connection_record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
+    configure_sqlite_engine_runtime(test_engine, file_backed=False)
 
     try:
         async with test_engine.begin() as conn:
@@ -140,18 +135,75 @@ async def test_run_requires_existing_experiment(db_session: AsyncSession):
         await db_session.flush()
 
 
-def test_experiment_column_is_timezone_aware():
-    column = Experiment.__table__.c.created_at
+@pytest.mark.anyio
+async def test_loaded_timestamps_are_normalized_to_utc(db_session: AsyncSession):
+    offset = timezone(timedelta(hours=5, minutes=30))
+    original = datetime(2026, 1, 2, 3, 4, tzinfo=offset)
+    experiment = Experiment(name="UTC test", created_at=original)
+    run = Run(
+        experiment=experiment,
+        name="run",
+        model_name="model",
+        created_at=original,
+        started_at=original,
+        finished_at=original,
+    )
+    metric = MetricFloat(run=run, name="loss", step=1, value=0.5, recorded_at=original)
+    db_session.add(metric)
+    await db_session.commit()
+    db_session.expunge_all()
 
-    assert column.type.timezone is True
+    stored_metric = (await db_session.scalars(select(MetricFloat))).one()
+    stored_run = (await db_session.scalars(select(Run))).one()
+    stored_experiment = (await db_session.scalars(select(Experiment))).one()
+    for timestamp in (
+        stored_experiment.created_at,
+        stored_run.created_at,
+        stored_run.started_at,
+        stored_run.finished_at,
+        stored_metric.recorded_at,
+    ):
+        assert timestamp is not None
+        assert timestamp.tzinfo is UTC
+        assert timestamp == original.astimezone(UTC)
 
 
-def test_run_columns_are_timezone_aware():
-    columns = Run.__table__.c
+@pytest.mark.anyio
+async def test_naive_timestamps_are_rejected(db_session: AsyncSession):
+    db_session.add(Experiment(name="naive", created_at=datetime(2026, 1, 2)))
+    with pytest.raises(StatementError, match="timezone-aware"):
+        await db_session.flush()
 
-    assert columns.created_at.type.timezone is True
-    assert columns.started_at.type.timezone is True
-    assert columns.finished_at.type.timezone is True
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("file_backed", [True, False])
+async def test_sqlite_connection_settings(tmp_path: Path, file_backed: bool):
+    path = tmp_path / "settings.db" if file_backed else ":memory:"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{path}")
+    configure_sqlite_engine_runtime(engine, file_backed=file_backed)
+    try:
+        async with engine.connect() as connection:
+            assert await connection.scalar(text("PRAGMA foreign_keys")) == 1
+            assert await connection.scalar(text("PRAGMA busy_timeout")) == 5_000
+            assert await connection.scalar(text("PRAGMA journal_mode")) == (
+                "wal" if file_backed else "memory"
+            )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(("value", "nonfinite"), [(None, 0), (0.5, 1), (None, 4)])
+async def test_database_rejects_invalid_metric_encoding(
+    db_session: AsyncSession, value: float | None, nonfinite: int
+):
+    experiment = Experiment(name="experiment")
+    run = Run(experiment=experiment, name="run", model_name="model")
+    db_session.add(
+        MetricFloat(run=run, name="loss", step=1, value=value, nonfinite=nonfinite)
+    )
+    with pytest.raises(IntegrityError, match="value_matches_nonfinite"):
+        await db_session.flush()
 
 
 @pytest.mark.anyio
