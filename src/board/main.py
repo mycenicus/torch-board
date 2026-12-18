@@ -23,20 +23,22 @@ from board.api.schemas import (
     ExperimentRequest,
     ExperimentResponse,
     MetricFloatResponse,
+    RunMetricsCommited,
+    RunMetricsRequest,
     RunRequest,
     RunResponse,
 )
 from board.db.database import IS_IN_MEMORY_DB, AsyncSessionLocal, get_db
 from board.db.models import Experiment, MetricFloat, Run
 from board.telemetry.connections import WebSocketsManager
-from board.telemetry.processor import process_telemetry_message
+from board.telemetry.processor import process_telemetry_messages
 from board.telemetry.protocol import TelemetryMessage
 from board.telemetry.schemas import parse_event_payload
 from board.telemetry.worker import TelemetryWorker
 
 logger = logging.getLogger(__name__)
 
-QUEUE_MAX_SIZE = 1000
+QUEUE_MAX_SIZE = 10_000
 
 
 @asynccontextmanager
@@ -60,14 +62,15 @@ async def lifespan(app: FastAPI):
     app.state.ws_connection_manager = ws_connection_manager
 
     worker = TelemetryWorker(
-        handler=partial(  # DB Session is partially applied
-            process_telemetry_message,
+        batch_handler=partial(
+            process_telemetry_messages,
             session_factory=session_factory,
             ws_connection_manager=ws_connection_manager,
         ),
         max_queue_size=QUEUE_MAX_SIZE,
+        batch_size=200,
+        flush_interval=0.1,
     )
-
     app.state.telemetry_worker = worker
     worker.start()
 
@@ -88,11 +91,6 @@ SessionDep = Annotated[AsyncSession, Depends(get_db)]
 app = FastAPI(lifespan=lifespan)
 
 
-@app.get("/")
-def read_root():
-    return {"Hello": "World"}
-
-
 @app.post("/api/v1/telemetry", status_code=status.HTTP_202_ACCEPTED)
 async def receive_telemetry(
     message: TelemetryMessage, request: Request
@@ -107,6 +105,11 @@ async def receive_telemetry(
             detail="Invalid telemetry payload",
         ) from exc
 
+    submit_telemetry(request, message)
+    return {"status": "accepted", "message_id": str(message.message_id)}
+
+
+def submit_telemetry(request: Request, message: TelemetryMessage) -> None:
     worker: TelemetryWorker = request.app.state.telemetry_worker
 
     try:
@@ -124,8 +127,6 @@ async def receive_telemetry(
             detail="Telemetry processing is unavailable",
         ) from exc
 
-    return {"status": "accepted", "message_id": str(message.message_id)}
-
 
 @app.get("/api/v1/telemetry/status")
 async def telemetry_status(request: Request):
@@ -133,9 +134,9 @@ async def telemetry_status(request: Request):
 
     return {
         "worker_running": worker.is_running,
-        "queue_size": worker.queue.qsize(),
-        "queue_capacity": worker.queue.maxsize,
-        "queue_remaining_capacity": (worker.queue.maxsize - worker.queue.qsize()),
+        "queue_size": worker.queue_size,
+        "queue_capacity": worker.queue_maxsize,
+        "queue_remaining_capacity": (worker.queue_maxsize - worker.queue_size),
     }
 
 
@@ -223,6 +224,45 @@ async def get_run(run_id: UUID, session: SessionDep) -> Run:
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found"
         )
     return run
+
+
+@app.post(
+    "/api/v1/runs/{run_id}/metrics",
+    status_code=status.HTTP_201_CREATED,
+    response_model=RunMetricsCommited,
+)
+async def add_metrics(
+    run_id: UUID, body: RunMetricsRequest, request: Request
+) -> RunMetricsCommited:
+    worker: TelemetryWorker = request.app.state.telemetry_worker
+
+    try:
+        result = await worker.submit_metrics(run_id, body)
+    except asyncio.QueueFull as exc:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Metric queue is full. Retry later.",
+            headers={"Retry-After": "1"},
+        ) from exc
+
+    if result == "missing_run":
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail=f"Run {run_id} not found",
+        )
+    if result == "internal_error":
+        raise HTTPException(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Metric persistence failed",
+        )
+    if result == "unavailable":
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Metric commit could not be confirmed",
+            headers={"Retry-After": "1"},
+        )
+
+    return RunMetricsCommited(inserted=len(body.metrics))
 
 
 @app.get("/api/v1/runs/{run_id}/metrics", response_model=list[MetricFloatResponse])

@@ -2,72 +2,101 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Literal, override
+from uuid import UUID
 
+from board.api.schemas import RunMetricsRequest
 from board.telemetry.protocol import TelemetryMessage
 
 logger = logging.getLogger(__name__)
 
 MessageHandler = Callable[[TelemetryMessage], Awaitable[None]]
+WriteResult = Literal["committed", "missing_run", "unavailable", "internal_error"]
 
 
-# TODO: multiple workers
-# TODO: durable queue
-# TODO: retry
-# TODO: message deduplication, idempotence
-# PERF: Replace with aqr or Celery?
-# PERF: ProcessPoolExecutor
-class TelemetryWorker:
-    """Bounded telemetry queue for processing messages"""
+@dataclass(slots=True)
+class PendingMetrics:
+    run_id: UUID
+    payload: RunMetricsRequest
+    received_at: datetime
+    result: asyncio.Future[WriteResult]
 
-    def __init__(self, handler: MessageHandler, max_queue_size: int = 1000):
+    def finish(self, outcome: WriteResult) -> None:
+        if not self.result.done():
+            self.result.set_result(outcome)
+
+
+TelemetryItem = TelemetryMessage | PendingMetrics
+BatchHandler = Callable[[list[TelemetryItem]], Awaitable[None]]
+
+
+class BaseAsyncWorker[ItemT](ABC):
+    """Asyncio worker with a bounded queue"""
+
+    def __init__(self, name: str, max_queue_size: int = 1000):
         if max_queue_size < 1:
             raise ValueError("max_queue_size must be positive")
 
-        self.queue: asyncio.Queue[TelemetryMessage] = asyncio.Queue(
-            maxsize=max_queue_size
-        )
-        self.handler = handler
+        self.name: str = name
+        self._queue: asyncio.Queue[ItemT] = asyncio.Queue(maxsize=max_queue_size)
         self._task: asyncio.Task[None] | None = None
+        self._stopping: bool = False
 
     @property
     def is_running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    @property
+    def queue_size(self) -> int:
+        return self._queue.qsize()
+
+    @property
+    def queue_maxsize(self) -> int:
+        return self._queue.maxsize
+
+    @abstractmethod
     async def _run(self) -> None:
-        """Consume messages until the task is cancelled"""
-        logger.info("Telemetry worker started")
+        """
+        Main loop for reading from self._queue
 
-        try:
-            while True:
-                message = await self.queue.get()
-
-                try:
-                    await self.handler(message)
-                except Exception:
-                    logger.exception(
-                        f"Failed to process telemetry message {message.message_id}"
-                    )
-                finally:
-                    self.queue.task_done()
-
-        except asyncio.CancelledError:
-            logger.info("Telemetry worker cancelled")
-            raise
+        Make sure it calls task_done()
+        """
 
     def start(self) -> None:
         """Start the background worker"""
-        if self.is_running:
-            raise RuntimeError("Telemetry worker is already running")
+        if self._task is not None:
+            raise RuntimeError(f"{self.name} is already running")
 
-        self._task = asyncio.create_task(self._run(), name="telemetry-worker")
+        if self._stopping:
+            self._queue = asyncio.Queue(maxsize=self._queue.maxsize)
+            self._stopping = False
+        self._task = asyncio.create_task(self._run(), name=self.name)
+        logger.info("%s started", self.name)
 
-    def submit(self, message: TelemetryMessage) -> None:
-        """Add a message without waiting for queue capacity"""
-        if not self.is_running:
-            raise RuntimeError("Telemetry worker is not running")
+    def submit_many(self, items: list[ItemT]) -> None:
+        """Add a list of messages without waiting for queue capacity"""
+        if not self.is_running or self._stopping:
+            raise RuntimeError(f"{self.name} is not accepting messages")
 
-        self.queue.put_nowait(message)
+        if self._queue.qsize() + len(items) > self._queue.maxsize:
+            raise asyncio.QueueFull(
+                f"{self.name}: Not enough capacity in queue for the whole batch"
+            )
+
+        for item in items:
+            self._queue.put_nowait(item)
+
+    async def join(self) -> None:
+        """Wait until the queued work has finished."""
+        await self._queue.join()
+
+    def _discard(self, item: ItemT) -> None:
+        """Handle an item left unprocessed during shutdown."""
 
     async def stop(self, timeout: float = 10.0) -> None:
         """Drain pending messages, then stop the worker"""
@@ -76,11 +105,13 @@ class TelemetryWorker:
 
         task = self._task
 
+        self._stopping = True
+        self._queue.shutdown()
         try:
-            await asyncio.wait_for(self.queue.join(), timeout=timeout)
+            await asyncio.wait_for(self._queue.join(), timeout=timeout)
         except TimeoutError:
             logger.warning(
-                f"Telemetry queue did not drain within {timeout:.1f} seconds"
+                "%s: Queue did not drain within %.1f seconds", self.name, timeout
             )
         finally:
             task.cancel()
@@ -89,7 +120,98 @@ class TelemetryWorker:
                 await task
             except asyncio.CancelledError:
                 pass
+            finally:
+                while not self._queue.empty():
+                    self._discard(self._queue.get_nowait())
+                    self._queue.task_done()
+                self._task = None
 
-            self._task = None
+        logger.info("%s stopped", self.name)
 
-        logger.info("Telemetry worker stopped")
+
+class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
+    """Process telemetry envelopes and direct metric requests in FIFO batches."""
+
+    def __init__(
+        self,
+        handler: MessageHandler | None = None,
+        max_queue_size: int = 20_000,
+        *,
+        batch_handler: BatchHandler | None = None,
+        batch_size: int = 200,
+        flush_interval: float = 0.1,
+    ) -> None:
+        if (handler is None) == (batch_handler is None):
+            raise ValueError("Provide one telemetry handler")
+        if batch_size < 1:
+            raise ValueError("Batch size must be positive")
+        if not math.isfinite(flush_interval) or flush_interval <= 0:
+            raise ValueError("Flush interval must be finite and positive")
+
+        super().__init__(name="telemetry-worker", max_queue_size=max_queue_size)
+        self.handler: MessageHandler | None = handler
+        self.batch_handler: BatchHandler | None = batch_handler
+        self.batch_size: int = batch_size if batch_handler is not None else 1
+        self.flush_interval: float = flush_interval
+
+    def submit(self, message: TelemetryMessage) -> None:
+        """Add a message without waiting for queue capacity"""
+        self.submit_many([message])
+
+    async def submit_metrics(
+        self, run_id: UUID, payload: RunMetricsRequest
+    ) -> WriteResult:
+        """Queue validated metrics and await their transaction result."""
+        if self.batch_handler is None:
+            return "unavailable"
+
+        result: asyncio.Future[WriteResult] = asyncio.get_running_loop().create_future()
+        try:
+            self.submit_many(
+                [PendingMetrics(run_id, payload, datetime.now(UTC), result)]
+            )
+        except RuntimeError:
+            return "unavailable"
+        return await result
+
+    @override
+    def _discard(self, item: TelemetryItem) -> None:
+        if isinstance(item, PendingMetrics):
+            item.finish("unavailable")
+
+    @override
+    async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+
+        while True:
+            try:
+                batch = [await self._queue.get()]
+            except asyncio.QueueShutDown:
+                return
+            try:
+                if len(batch) < self.batch_size:
+                    try:
+                        async with asyncio.timeout_at(
+                            loop.time() + self.flush_interval
+                        ):
+                            while len(batch) < self.batch_size:
+                                batch.append(await self._queue.get())
+                    except TimeoutError, asyncio.QueueShutDown:
+                        pass
+
+                if self.batch_handler is not None:
+                    await self.batch_handler(batch)
+                elif self.handler is not None and isinstance(
+                    batch[0], TelemetryMessage
+                ):
+                    await self.handler(batch[0])
+            except Exception:
+                logger.exception(
+                    "Failed to process %d ingestion requests",
+                    len(batch),
+                )
+            finally:
+                # Is called if we get CancelledError or any other error
+                for item in batch:
+                    self._discard(item)
+                    self._queue.task_done()
