@@ -80,6 +80,7 @@ class RunMetricsRequest(StrictModel):
 class RunMetricsCommited(StrictModel):
     status: Literal["committed"] = "committed"
     inserted: int
+    duplicate: bool = False
 
 
 class MetricFloatResponse(StrictModel):

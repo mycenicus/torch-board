@@ -3,12 +3,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import cast
-from uuid import UUID
 
-from sqlalchemy import Table, insert, select
+from sqlalchemy import Table, insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from board.api.schemas import MetricFloatResponse, RunMetricsRequest
+from board.db.idempotency import (
+    TelemetryReceipt,
+    TelemetryReceiptOutcome,
+    claim_receipts,
+)
 from board.db.models import (
     NONFINITE_NAN,
     NONFINITE_NEG_INF,
@@ -25,7 +29,7 @@ RUNS = cast(Table, Run.__table__)
 
 @dataclass(frozen=True, slots=True)
 class MetricWrite:
-    run_id: UUID
+    receipt: TelemetryReceipt
     payload: MetricBatch | RunMetricsRequest
     recorded_at: datetime
 
@@ -43,23 +47,22 @@ def encode_metric_value(value: float) -> tuple[float | None, int]:
 async def persist_metrics(
     session_factory: async_sessionmaker[AsyncSession],
     batches: Sequence[MetricWrite],
-) -> tuple[set[UUID], list[MetricFloatResponse]]:
+) -> tuple[list[TelemetryReceiptOutcome], list[MetricFloatResponse]]:
     """Insert validated sample batches in one transaction and return committed rows."""
     async with session_factory.begin() as session:
-        run_ids = {batch.run_id for batch in batches}
-        existing = set(
-            await session.scalars(select(RUNS.c.id).where(RUNS.c.id.in_(run_ids)))
-        )
+        outcomes = await claim_receipts(session, [batch.receipt for batch in batches])
+
         rows: list[dict[str, object]] = []
-        for batch in batches:
-            if batch.run_id not in existing:
+
+        for batch, outcome in zip(batches, outcomes, strict=True):
+            if outcome != "committed":
                 continue
 
             for sample in batch.payload.metrics:
                 value, nonfinite = encode_metric_value(sample.value)
                 rows.append(
                     {
-                        "run_id": batch.run_id,
+                        "run_id": batch.receipt.run_id,
                         "name": sample.name,
                         "value": value,
                         "nonfinite": nonfinite,
@@ -69,6 +72,7 @@ async def persist_metrics(
                 )
 
         records: list[MetricFloatResponse] = []
+
         if rows:
             result = await session.execute(insert(METRICS).returning(*METRICS.c), rows)
             records = [
@@ -76,4 +80,4 @@ async def persist_metrics(
             ]
 
     records.sort(key=lambda record: record.id)
-    return existing, records
+    return outcomes, records

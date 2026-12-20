@@ -1,29 +1,114 @@
 import logging
+import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC
 
 from pydantic import ValidationError
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from board.api.schemas import MetricFloatResponse
+from board.api.schemas import MetricFloatResponse, RunResponse
 from board.db.database import AsyncSessionLocal
+from board.db.idempotency import (
+    TelemetryReceipt,
+    TelemetryReceiptOutcome,
+    claim_receipts,
+    make_receipt,
+)
 from board.db.models import Run
 from board.db.writer import MetricWrite, persist_metrics
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.protocol import TelemetryMessage
 from board.telemetry.schemas import (
-    MAX_METRICS_PER_BATCH,
     MetricBatch,
     RunStatus,
     parse_event_payload,
 )
-from board.telemetry.worker import PendingMetrics, TelemetryItem, WriteResult
+from board.telemetry.worker import (
+    PendingMetrics,
+    PendingTelemetry,
+    TelemetryItem,
+    WriteResult,
+)
 
 logger = logging.getLogger(__name__)
 
+MAX_METRICS_PER_FLUSH = 10_000
+
 
 class UnknownRunError(Exception):
-    """Raised when something is not found in DB."""
+    """Raised when Run is not found in DB."""
+
+
+def finish(item: TelemetryItem, outcome: WriteResult) -> None:
+    if isinstance(item, (PendingTelemetry, PendingMetrics)):
+        item.finish(outcome)
+    elif outcome not in {"committed", "duplicate"}:
+        logger.warning("Telemetry message %s: %s", item.message_id, outcome)
+
+
+def envelope_receipt(
+    message: TelemetryMessage, payload: MetricBatch | RunStatus
+) -> TelemetryReceipt:
+    return make_receipt(
+        message.run_id,
+        "telemetry",
+        message.message_id,
+        {
+            "protocol_version": message.protocol_version,
+            "event_type": message.event_type,
+            "source": message.source.model_dump(),
+            "sequence": message.sequence,
+            "timestamp": (
+                message.timestamp.astimezone(UTC).isoformat()
+                if "timestamp" in message.model_fields_set
+                else None
+            ),
+            "payload": payload.model_dump(),
+            "extensions": message.extensions,
+        },
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StatusWrite:
+    message: TelemetryMessage
+    payload: RunStatus
+
+
+def _prepare_envelope(
+    message: TelemetryMessage, payload: MetricBatch | RunStatus | None = None
+) -> MetricWrite | StatusWrite | None:
+    parsed = (
+        parse_event_payload(message.event_type, message.payload)
+        if payload is None
+        else payload
+    )
+
+    match parsed:
+        case MetricBatch() as metrics if message.event_type == "metrics.batch":
+            return MetricWrite(
+                envelope_receipt(message, metrics), metrics, message.timestamp
+            )
+        case RunStatus() as run_status if message.event_type == "run.status":
+            return StatusWrite(message, run_status)
+        case _:
+            return None
+
+
+def _prepare_item(item: TelemetryItem) -> MetricWrite | StatusWrite | None:
+    match item:
+        case PendingMetrics():
+            receipt = make_receipt(
+                item.run_id, "metrics", item.request_id, item.payload.model_dump()
+            )
+            return MetricWrite(receipt, item.payload, item.received_at)
+        case PendingTelemetry():
+            return _prepare_envelope(item.message, item.payload)
+        case TelemetryMessage():
+            return _prepare_envelope(item)
 
 
 async def process_telemetry_message(
@@ -31,28 +116,23 @@ async def process_telemetry_message(
     session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
     ws_connection_manager: WebSocketsManager | None = None,
 ) -> None:
-    """Validate and persist one telemetry envelope."""
-    payload = parse_event_payload(message.event_type, message.payload)
-
-    match message.event_type:
-        case "metrics.batch":
-            if not isinstance(payload, MetricBatch):
-                raise TypeError("Unexpected payload type for metrics.batch")
-            existing, records = await persist_metrics(
-                session_factory,
-                [MetricWrite(message.run_id, payload, message.timestamp)],
-            )
-            if message.run_id not in existing:
-                raise UnknownRunError(f"Run {message.run_id} does not exist")
+    """Persist a standalone envelope, propagating its errors to the caller."""
+    match _prepare_envelope(message):
+        case MetricWrite() as write:
+            (outcome,), records = await persist_metrics(session_factory, [write])
             await _publish_metrics(ws_connection_manager, records)
+        case StatusWrite() as write:
+            outcome, record = await persist_status(
+                session_factory, write.message, write.payload
+            )
+            await _publish_status(ws_connection_manager, record)
+        case None:
+            return
 
-        case "run.status":
-            if not isinstance(payload, RunStatus):
-                raise TypeError("Unexpected payload type for run.status")
-            await handle_run_status(session_factory, message, payload)
-
-        case _:
-            logger.info("Ignoring unsupported event: %s", message.event_type)
+    if outcome == "missing_run":
+        raise UnknownRunError(f"Run {message.run_id} does not exist")
+    if outcome == "conflict":
+        raise ValueError("Message ID reused with a different payload")
 
 
 async def process_telemetry_messages(
@@ -64,128 +144,154 @@ async def process_telemetry_messages(
     pending: list[tuple[TelemetryItem, MetricWrite]] = []
     row_count = 0
 
-    for item in messages:
-        if isinstance(item, PendingMetrics):
-            # The run-scoped endpoint already validated this schema.
-            write = MetricWrite(item.run_id, item.payload, item.received_at)
-        elif item.event_type == "metrics.batch":
-            try:
-                payload = MetricBatch.model_validate(item.payload)
-            except ValidationError:
-                logger.exception("Invalid metric batch %s", item.message_id)
-                continue
-            write = MetricWrite(item.run_id, payload, item.timestamp)
-        else:
-            if pending:
-                await _flush_and_publish(
-                    session_factory, ws_connection_manager, pending
-                )
-                pending.clear()
-                row_count = 0
-
-            try:
-                await process_telemetry_message(
-                    item, session_factory, ws_connection_manager
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to process telemetry message %s", item.message_id
-                )
-            continue
-
-        if row_count + len(write.payload.metrics) > MAX_METRICS_PER_BATCH:
+    async def flush() -> None:
+        nonlocal row_count
+        if pending:
             await _flush_and_publish(session_factory, ws_connection_manager, pending)
             pending.clear()
             row_count = 0
 
-        pending.append((item, write))
-        row_count += len(write.payload.metrics)
+    for item in messages:
+        try:
+            write = _prepare_item(item)
+        except ValidationError:
+            finish(item, "validation_error")
+            continue
+        except Exception:
+            logger.exception("Could not prepare telemetry for persistence")
+            finish(item, "internal_error")
+            continue
 
-    if pending:
-        await _flush_and_publish(session_factory, ws_connection_manager, pending)
+        match write:
+            case MetricWrite():
+                if row_count + len(write.payload.metrics) > MAX_METRICS_PER_FLUSH:
+                    await flush()
+                pending.append((item, write))
+                row_count += len(write.payload.metrics)
+            case StatusWrite():
+                await flush()
+                await _process_status(
+                    item, write, session_factory, ws_connection_manager
+                )
+            case None:
+                await flush()
+                finish(item, "validation_error")
+
+    await flush()
+
+
+async def _process_status(
+    item: TelemetryItem,
+    write: StatusWrite,
+    session_factory: async_sessionmaker[AsyncSession],
+    sockets: WebSocketsManager | None,
+) -> None:
+    try:
+        outcome, record = await persist_status(
+            session_factory, write.message, write.payload
+        )
+    except Exception as exc:
+        logger.exception("Failed to persist run status")
+        finish(item, persistence_error(exc))
+        return
+
+    finish(item, outcome)
+    await _publish_status(sockets, record)
+
+
+def persistence_error(exc: Exception) -> WriteResult:
+    if isinstance(exc, UnknownRunError):
+        return "missing_run"
+    if isinstance(exc, PoolTimeout):
+        return "unavailable"
+    if isinstance(exc, DBAPIError):
+        code = getattr(exc.orig, "sqlite_errorcode", None)
+        if exc.connection_invalidated or (
+            isinstance(code, int)
+            and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        ):
+            return "unavailable"
+    return "internal_error"
 
 
 async def _flush_and_publish(
     session_factory: async_sessionmaker[AsyncSession],
-    ws_connection_manager: WebSocketsManager | None,
+    sockets: WebSocketsManager | None,
     pending: list[tuple[TelemetryItem, MetricWrite]],
 ) -> None:
     try:
-        existing, records = await persist_metrics(
+        outcomes, records = await persist_metrics(
             session_factory, [write for _, write in pending]
         )
     except Exception as exc:
         logger.exception("Failed metric flush containing %d requests", len(pending))
-        outcome: WriteResult = (
-            "unavailable" if isinstance(exc, SQLAlchemyError) else "internal_error"
-        )
         for item, _ in pending:
-            if isinstance(item, PendingMetrics):
-                item.finish(outcome)
+            finish(item, persistence_error(exc))
         return
 
     # persist_metrics returns only after the transaction commits.
-    for item, write in pending:
-        if isinstance(item, PendingMetrics):
-            item.finish("committed" if write.run_id in existing else "missing_run")
-        elif write.run_id not in existing:
-            logger.warning(
-                "Run %s does not exist; dropped metric message %s",
-                write.run_id,
-                item.message_id,
-            )
+    for (item, _), outcome in zip(pending, outcomes, strict=True):
+        finish(item, outcome)
 
-    await _publish_metrics(ws_connection_manager, records)
+    await _publish_metrics(sockets, records)
 
 
 async def _publish_metrics(
-    ws_connection_manager: WebSocketsManager | None,
+    sockets: WebSocketsManager | None,
     records: list[MetricFloatResponse],
 ) -> None:
-    if ws_connection_manager is None:
-        return
+    if sockets is not None:
+        for record in records:
+            try:
+                await sockets.publish_metric(
+                    record.run_id, record.model_dump(mode="json")
+                )
+            except Exception:
+                logger.exception("Could not publish committed metric %s", record.id)
 
-    for record in records:
+
+async def _publish_status(
+    sockets: WebSocketsManager | None, record: RunResponse | None
+) -> None:
+    if sockets is not None and record is not None:
         try:
-            await ws_connection_manager.publish_metric(
-                record.run_id, record.model_dump(mode="json")
-            )
+            await sockets.publish_run_status(record.id, record.model_dump(mode="json"))
         except Exception:
-            logger.exception("Could not publish committed metric %s", record.id)
+            logger.exception("Could not publish committed status for %s", record.id)
 
 
-async def handle_run_status(
+async def persist_status(
     session_factory: async_sessionmaker[AsyncSession],
     message: TelemetryMessage,
     payload: RunStatus,
-) -> None:
+) -> tuple[TelemetryReceiptOutcome, RunResponse | None]:
     async with session_factory.begin() as session:
-        run = await session.get(Run, message.run_id)
+        (outcome,) = await claim_receipts(session, [envelope_receipt(message, payload)])
+        if outcome != "committed":
+            return outcome, None
 
+        run = await session.get(Run, message.run_id)
         if run is None:
             raise UnknownRunError(f"Run {message.run_id} does not exist")
 
-        old_status = run.status
+        if not _apply_status(run, message, payload):
+            return "committed", None
 
-        if old_status in ("completed", "failed"):
-            logger.debug(
-                "Ignoring change of status for %s: status=%s",
-                message.run_id,
-                old_status,
-            )
-            return
+        await session.flush()
+        record = RunResponse.model_validate(run)
 
-        if payload.status == "running":
-            if old_status == "pending":
-                run.status = payload.status
-                run.started_at = message.timestamp
-        elif payload.status in ("completed", "failed"):
-            run.status = payload.status
-            run.finished_at = message.timestamp
+    return "committed", record
 
-    logger.debug(
-        'Changed run status for %s: from "%s" to "%s"',
-        message.run_id,
-        old_status,
-        payload.status,
-    )
+
+def _apply_status(run: Run, message: TelemetryMessage, payload: RunStatus) -> bool:
+    """Apply a lifecycle transition and report whether the run changed."""
+    if run.status in ("completed", "failed") or run.status == payload.status:
+        return False
+
+    run.status = payload.status
+    timestamp = message.timestamp.astimezone(UTC)
+    if payload.status == "running":
+        run.started_at = timestamp
+    else:
+        run.finished_at = timestamp
+    return True

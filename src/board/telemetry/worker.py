@@ -5,18 +5,27 @@ import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Literal, override
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from board.api.schemas import RunMetricsRequest
 from board.telemetry.protocol import TelemetryMessage
+from board.telemetry.schemas import MetricBatch, RunStatus
 
 logger = logging.getLogger(__name__)
 
 MessageHandler = Callable[[TelemetryMessage], Awaitable[None]]
-WriteResult = Literal["committed", "missing_run", "unavailable", "internal_error"]
+WriteResult = Literal[
+    "committed",
+    "duplicate",
+    "conflict",
+    "missing_run",
+    "unavailable",
+    "internal_error",
+    "validation_error",
+]
 
 
 @dataclass(slots=True)
@@ -25,13 +34,25 @@ class PendingMetrics:
     payload: RunMetricsRequest
     received_at: datetime
     result: asyncio.Future[WriteResult]
+    request_id: UUID = field(default_factory=uuid4)
 
     def finish(self, outcome: WriteResult) -> None:
         if not self.result.done():
             self.result.set_result(outcome)
 
 
-TelemetryItem = TelemetryMessage | PendingMetrics
+@dataclass(slots=True)
+class PendingTelemetry:
+    message: TelemetryMessage
+    result: asyncio.Future[WriteResult]
+    payload: MetricBatch | RunStatus | None = None
+
+    def finish(self, outcome: WriteResult) -> None:
+        if not self.result.done():
+            self.result.set_result(outcome)
+
+
+TelemetryItem = TelemetryMessage | PendingMetrics | PendingTelemetry
 BatchHandler = Callable[[list[TelemetryItem]], Awaitable[None]]
 
 
@@ -58,6 +79,10 @@ class BaseAsyncWorker[ItemT](ABC):
     @property
     def queue_maxsize(self) -> int:
         return self._queue.maxsize
+
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
 
     @abstractmethod
     async def _run(self) -> None:
@@ -159,24 +184,50 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
         self.submit_many([message])
 
     async def submit_metrics(
-        self, run_id: UUID, payload: RunMetricsRequest
+        self, run_id: UUID, payload: RunMetricsRequest, request_id: UUID | None = None
     ) -> WriteResult:
         """Queue validated metrics and await their transaction result."""
         if self.batch_handler is None:
             return "unavailable"
 
         result: asyncio.Future[WriteResult] = asyncio.get_running_loop().create_future()
+
         try:
             self.submit_many(
-                [PendingMetrics(run_id, payload, datetime.now(UTC), result)]
+                [
+                    PendingMetrics(
+                        run_id,
+                        payload,
+                        datetime.now(UTC),
+                        result,
+                        request_id or uuid4(),
+                    )
+                ]
             )
         except RuntimeError:
             return "unavailable"
+
+        return await result
+
+    async def submit_telemetry(
+        self, message: TelemetryMessage, payload: MetricBatch | RunStatus | None = None
+    ) -> WriteResult:
+        """Queue validated metrics and await their transaction result."""
+        if self.batch_handler is None:
+            return "unavailable"
+
+        result: asyncio.Future[WriteResult] = asyncio.get_running_loop().create_future()
+
+        try:
+            self.submit_many([PendingTelemetry(message, result, payload)])
+        except RuntimeError:
+            return "unavailable"
+
         return await result
 
     @override
     def _discard(self, item: TelemetryItem) -> None:
-        if isinstance(item, PendingMetrics):
+        if isinstance(item, (PendingMetrics, PendingTelemetry)):
             item.finish("unavailable")
 
     @override

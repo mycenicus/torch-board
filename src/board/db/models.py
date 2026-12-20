@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, Enum, ForeignKey, SmallInteger, String
+from sqlalchemy import CheckConstraint, Enum, ForeignKey, Index, SmallInteger, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from board.db.database import TelemetryBase, TZDateTime
@@ -91,3 +91,17 @@ class MetricFloat(TelemetryBase):
     step:        Mapped[int]          = mapped_column(CheckConstraint("step >= 0", name="step_positive"))
     recorded_at: Mapped[datetime]     = mapped_column(TZDateTime, default=utc_now)
     # fmt: off
+
+
+class IngestionReceipt(TelemetryBase):
+    __tablename__: str = "ingestion_receipt"
+    __table_args__ = (
+        Index("ix_ingestion_run_id_scope_request_id", "run_id", "scope", "request_id"),
+    )
+
+    # fmt: off
+    request_id:   Mapped[UUID] = mapped_column(primary_key=True)
+    run_id:       Mapped[UUID] = mapped_column(ForeignKey("run.id"), primary_key=True)
+    scope:        Mapped[str]  = mapped_column(String(16), primary_key=True)
+    payload_hash: Mapped[str]  = mapped_column(String(64))
+    # fmt: on
