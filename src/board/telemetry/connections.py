@@ -41,7 +41,7 @@ class WebSocketsManager:
             async with asyncio.timeout(self.CLIENT_CLEANUP_TIMEOUT):
                 await websocket.close(code=1001, reason="Server is shutting down.")
         except TimeoutError:
-            logger.warning("Timed oud rejecting WebSocket during shutdown")
+            logger.warning("Timed out rejecting WebSocket during shutdown")
         except RuntimeError, WebSocketDisconnect, OSError:
             logger.debug("WebSocket was already closed during rejection.")
 
@@ -170,13 +170,7 @@ class WebSocketsManager:
     ) -> None:
         self._schedule_disconnect(run_id, client, close_code=close_code, reason=reason)
 
-    async def publish_metric(self, run_id: UUID, metric: dict[str, object]) -> None:
-        message: dict[str, object] = {
-            "type": "metric_update",
-            "run_id": str(run_id),
-            "metric": metric,
-        }
-
+    async def _publish(self, run_id: UUID, message: dict[str, object]) -> None:
         # If the queue fills, close the client so it can reconnect and
         # recover over HTTP
         for client in tuple(self._clients.get(run_id, ())):
@@ -196,6 +190,16 @@ class WebSocketsManager:
         # put_nowait() doesn't suspend. Give sender tasks a chance to drain
         # their queues before the next metric is published.
         await asyncio.sleep(0)
+
+    async def publish_metric(self, run_id: UUID, metric: dict[str, object]) -> None:
+        await self._publish(
+            run_id, {"type": "metric_update", "run_id": str(run_id), "metric": metric}
+        )
+
+    async def publish_run_status(self, run_id: UUID, run: dict[str, object]) -> None:
+        await self._publish(
+            run_id, {"type": "run_status_update", "run_id": str(run_id), "run": run}
+        )
 
     async def close_all(self) -> None:
         async with self._lifecycle_lock:

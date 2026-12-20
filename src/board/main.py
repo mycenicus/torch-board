@@ -1,5 +1,7 @@
 import asyncio
+import json
 import logging
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from functools import partial
 from typing import Annotated
@@ -8,13 +10,16 @@ from uuid import UUID
 from fastapi import (
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Query,
     Request,
+    Response,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
+from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,12 +38,13 @@ from board.db.models import Experiment, MetricFloat, Run
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.processor import process_telemetry_messages
 from board.telemetry.protocol import TelemetryMessage
-from board.telemetry.schemas import parse_event_payload
-from board.telemetry.worker import TelemetryWorker
+from board.telemetry.schemas import MetricBatch, RunStatus, parse_event_payload
+from board.telemetry.worker import TelemetryWorker, WriteResult
 
 logger = logging.getLogger(__name__)
 
 QUEUE_MAX_SIZE = 10_000
+COMMIT_TIMEOUT = 5.0
 
 
 @asynccontextmanager
@@ -91,41 +97,108 @@ SessionDep = Annotated[AsyncSession, Depends(get_db)]
 app = FastAPI(lifespan=lifespan)
 
 
-@app.post("/api/v1/telemetry", status_code=status.HTTP_202_ACCEPTED)
-async def receive_telemetry(
-    message: TelemetryMessage, request: Request
-) -> dict[str, str]:
-    """Validate and enqueue an incoming telemetry message"""
-
+async def wait_for_commit(awaitable: Awaitable[WriteResult]) -> bool:
     try:
-        parse_event_payload(message.event_type, message.payload)
-    except ValidationError as exc:
+        async with asyncio.timeout(COMMIT_TIMEOUT):
+            result = await awaitable
+    except (asyncio.QueueFull, TimeoutError, RuntimeError) as exc:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail="Invalid telemetry payload",
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Ingestion could not be confirmed. Retry with the same key.",
+            headers={"Retry-After": "1"},
         ) from exc
 
-    submit_telemetry(request, message)
-    return {"status": "accepted", "message_id": str(message.message_id)}
+    if result == "missing_run":
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run not found")
 
-
-def submit_telemetry(request: Request, message: TelemetryMessage) -> None:
-    worker: TelemetryWorker = request.app.state.telemetry_worker
-
-    try:
-        worker.submit(message)
-    except asyncio.QueueFull:
+    if result == "conflict":
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Telemetry queue is full. Retry later.",
+            status.HTTP_409_CONFLICT, "idempotency key reused with a different request"
+        )
+
+    if result == "validation_error":
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid telemetry payload"
+        )
+    if result == "unavailable":
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Ingestion could not be confirmed. Retry with the same key.",
             headers={"Retry-After": "1"},
         )
-    except RuntimeError as exc:
-        logger.error("Telemetry worker unavailable: %s", exc)
+    if result == "internal_error":
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Telemetry processing is unavailable",
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "Ingestion failed",
+        )
+
+    return result == "duplicate"
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(_request: Request, exc: RequestValidationError) -> Response:
+    details = [
+        {
+            "loc": error["loc"],
+            "msg": error["msg"],
+            "type": error["type"],
+        }
+        for error in exc.errors()
+    ]
+
+    return Response(
+        content=json.dumps(
+            {"detail": details},
+            ensure_ascii=True,
+            allow_nan=False,
+        ),
+        media_type="application/json",
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+    )
+
+
+@app.get("/api/v1/health")
+async def health(request: Request, session: SessionDep) -> dict[str, object]:
+    worker: TelemetryWorker = request.app.state.telemetry_worker
+    await session.execute(select(1))
+    return {"status": "ok", "telemetry_worker_running": worker.is_running}
+
+
+@app.post("/api/v1/telemetry", status_code=status.HTTP_200_OK)
+async def receive_telemetry(
+    message: TelemetryMessage, request: Request
+) -> dict[str, str | bool]:
+    if "message_id" not in message.model_fields_set:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "message_id is required"
+        )
+
+    if message.event_type not in {"metrics.batch", "run.status"}:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Unsupported telemetry event type"
+        )
+
+    try:
+        payload = parse_event_payload(message.event_type, message.payload)
+    except ValidationError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid telemetry payload"
         ) from exc
+
+    if not isinstance(payload, (MetricBatch, RunStatus)):
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid telemetry payload"
+        )
+
+    worker: TelemetryWorker = request.app.state.telemetry_worker
+
+    duplicate = await wait_for_commit(worker.submit_telemetry(message, payload))
+
+    return {
+        "status": "committed",
+        "message_id": str(message.message_id),
+        "duplicate": duplicate,
+    }
 
 
 @app.get("/api/v1/telemetry/status")
@@ -232,37 +305,24 @@ async def get_run(run_id: UUID, session: SessionDep) -> Run:
     response_model=RunMetricsCommited,
 )
 async def add_metrics(
-    run_id: UUID, body: RunMetricsRequest, request: Request
+    run_id: UUID,
+    body: RunMetricsRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: Annotated[UUID, Header(alias="Idempotency-Key")],
 ) -> RunMetricsCommited:
     worker: TelemetryWorker = request.app.state.telemetry_worker
 
-    try:
-        result = await worker.submit_metrics(run_id, body)
-    except asyncio.QueueFull as exc:
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            detail="Metric queue is full. Retry later.",
-            headers={"Retry-After": "1"},
-        ) from exc
+    duplicate = await wait_for_commit(
+        worker.submit_metrics(run_id, body, idempotency_key)
+    )
 
-    if result == "missing_run":
-        raise HTTPException(
-            status.HTTP_404_NOT_FOUND,
-            detail=f"Run {run_id} not found",
-        )
-    if result == "internal_error":
-        raise HTTPException(
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Metric persistence failed",
-        )
-    if result == "unavailable":
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Metric commit could not be confirmed",
-            headers={"Retry-After": "1"},
-        )
+    if duplicate:
+        response.status_code = status.HTTP_200_OK
 
-    return RunMetricsCommited(inserted=len(body.metrics))
+    return RunMetricsCommited(
+        inserted=0 if duplicate else len(body.metrics), duplicate=duplicate
+    )
 
 
 @app.get("/api/v1/runs/{run_id}/metrics", response_model=list[MetricFloatResponse])
