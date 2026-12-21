@@ -192,6 +192,53 @@ def test_initial_schema_preserves_monotonic_metric_ids(alembic_config: Config) -
 
 def test_single_initial_revision(alembic_config: Config):
     script = ScriptDirectory.from_config(alembic_config)
-    revisions = list(script.walk_revisions())
-    assert len(revisions) == 1
-    assert revisions[0].down_revision is None
+    assert script.get_bases() == ["e73f6acb412d"]
+    assert script.get_heads() == ["e73f6acb412d"]
+    assert len(list(script.walk_revisions())) == 1
+
+
+def test_initial_schema_supports_confirmed_and_unconfirmed_receipts(
+    alembic_config: Config,
+):
+    command.upgrade(alembic_config, "head")
+    url = alembic_config.get_main_option("sqlalchemy.url")
+    assert url
+    engine = create_engine(make_url(url).set(drivername="sqlite+pysqlite"))
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO experiment (id, name, created_at) VALUES (1, 'old', CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO run (id, experiment_id, name, model_name, status, created_at) "
+                    "VALUES ('00000000000000000000000000000001', 1, 'old', 'model', 'completed', CURRENT_TIMESTAMP)"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO ingestion_receipt (request_id, run_id, scope, payload_hash) "
+                    "SELECT '00000000000000000000000000000002', id, 'telemetry', 'unconfirmed-hash' FROM run"
+                )
+            )
+
+            conn.execute(
+                text(
+                    "INSERT INTO ingestion_receipt (request_id, run_id, scope, payload_hash, confirmed_status) "
+                    "SELECT '00000000000000000000000000000003', id, 'telemetry', 'confirmed-hash', 'completed' FROM run"
+                )
+            )
+
+        with engine.begin() as conn:
+            assert conn.execute(
+                text(
+                    "SELECT payload_hash, confirmed_status FROM ingestion_receipt ORDER BY request_id"
+                )
+            ).all() == [("unconfirmed-hash", None), ("confirmed-hash", "completed")]
+            assert (
+                conn.execute(text("SELECT status FROM run")).scalar_one() == "completed"
+            )
+    finally:
+        engine.dispose()
