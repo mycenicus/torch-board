@@ -12,6 +12,7 @@ from board.api.schemas import MetricFloatRequest, RunMetricsRequest
 from board.db.database import TelemetryBase
 from board.db.models import Experiment, MetricFloat, Run
 from board.telemetry.processor import (
+    RunStatusConflictError,
     UnknownRunError,
     process_telemetry_message,
     process_telemetry_messages,
@@ -67,6 +68,8 @@ async def get_run(
 
 def make_message_metrics_batch(run_id: UUID) -> TelemetryMessage:
     return TelemetryMessage(
+        protocol_version="0.3",
+        message_id=uuid4(),
         run_id=run_id,
         source=TelemetrySource(machine_id="some-machine"),
         sequence=1,
@@ -85,6 +88,8 @@ def make_message_run_status(
     run_id: UUID, timestamp: datetime, status: str
 ) -> TelemetryMessage:
     return TelemetryMessage(
+        protocol_version="0.3",
+        message_id=uuid4(),
         timestamp=timestamp,
         run_id=run_id,
         source=TelemetrySource(machine_id="some-machine"),
@@ -303,7 +308,11 @@ async def test_run_terminal_status_cannot_be_changed(
         existing_run.id, incoming_timestamp, incoming_status
     )
 
-    await process_telemetry_message(message2, test_session_factory)
+    if incoming_status == initial_status:
+        await process_telemetry_message(message2, test_session_factory)
+    else:
+        with pytest.raises(RunStatusConflictError):
+            await process_telemetry_message(message2, test_session_factory)
 
     run = await get_run(test_session_factory, existing_run.id)
 

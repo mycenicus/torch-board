@@ -41,6 +41,7 @@ async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]
 def valid_message():
     return {
         "run_id": uuid4().hex,
+        "protocol_version": "0.3",
         "message_id": uuid4().hex,
         "sequence": 1,
         "event_type": "metrics.batch",
@@ -128,7 +129,12 @@ async def test_rejects_metrics_that_cannot_be_stored(
 @pytest.mark.anyio
 @pytest.mark.parametrize(
     ("outcome", "expected_status"),
-    [("unavailable", 503), ("validation_error", 422), ("internal_error", 500)],
+    [
+        ("unavailable", 503),
+        ("validation_error", 422),
+        ("internal_error", 500),
+        ("status_conflict", 409),
+    ],
 )
 async def test_failed_worker_result_is_not_acknowledged(
     client: AsyncClient,
@@ -146,3 +152,27 @@ async def test_failed_worker_result_is_not_acknowledged(
     )
     response = await client.post("/api/v1/telemetry", json=valid_message())
     assert response.status_code == expected_status
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("version", [None, "0.2"])
+async def test_unsupported_protocol_is_rejected(
+    client: AsyncClient, version: str | None
+):
+    body = valid_message()
+    if version is None:
+        body.pop("protocol_version")
+    else:
+        body["protocol_version"] = version
+    response = await client.post("/api/v1/telemetry", json=body)
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_commit_envelope_without_id_is_rejected(client: AsyncClient):
+    body = valid_message()
+    body.pop("message_id")
+
+    response = await client.post("/api/v1/telemetry", json=body)
+
+    assert response.status_code == 422

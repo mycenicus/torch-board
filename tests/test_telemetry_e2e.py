@@ -36,6 +36,8 @@ from board.db.models import Experiment, IngestionReceipt, MetricFloat, Run
 from board.db.writer import MetricWrite, persist_metrics
 from board.telemetry import processor
 from board.telemetry.connections import WebSocketsManager
+from board.telemetry.protocol import TelemetryMessage
+from board.telemetry.schemas import RunStatus
 from board.telemetry.worker import TelemetryItem, TelemetryWorker
 
 
@@ -120,6 +122,7 @@ async def make_message(
 ) -> dict[str, Any]:
     return {
         "run_id": str(run_id),
+        "protocol_version": "0.3",
         "message_id": str(uuid4()),
         "timestamp": timestamp.isoformat(),
         "sequence": sequence,
@@ -817,8 +820,6 @@ async def test_full_shared_queue_returns_503(
     worker = TelemetryWorker(batch_handler=block, max_queue_size=1, batch_size=1)
     monkeypatch.setattr(main.app.state, "telemetry_worker", worker)
     worker.start()
-    from board.telemetry.protocol import TelemetryMessage
-
     message = TelemetryMessage.model_validate(
         await make_message(run_id, "metrics.batch", metric_body(1), datetime.now(UTC))
     )
@@ -988,3 +989,126 @@ async def test_nonfinite_values_are_json_safe_and_cursor_advances(
     assert ids == sorted(set(ids))
     page = await client.get(f"/api/v1/runs/{run_id}/metrics?after_id={ids[0]}")
     assert [row["id"] for row in page.json()] == ids[1:]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("original", "conflicting"), [("completed", "failed"), ("failed", "completed")]
+)
+async def test_conflicting_terminal_status_is_never_acknowledged(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    original: str,
+    conflicting: str,
+):
+    run_id = await create_run(test_session_factory)
+    url = "/api/v1/telemetry"
+    original_message = await make_message(
+        run_id, "run.status", {"status": original}, datetime.now(UTC)
+    )
+    rejected = await make_message(
+        run_id, "run.status", {"status": conflicting}, datetime.now(UTC)
+    )
+
+    assert (await client.post(url, json=original_message)).status_code == 200
+    for _ in range(2):
+        assert (await client.post(url, json=rejected)).status_code == 409
+
+    # Both a replay and a separate matching terminal event are valid.
+    replay = await client.post(url, json=original_message)
+    assert replay.status_code == 200 and replay.json()["duplicate"]
+    matching = {**original_message, "message_id": str(uuid4())}
+    assert (await client.post(url, json=matching)).status_code == 200
+
+    async with test_session_factory() as session:
+        receipt = await session.get(
+            IngestionReceipt,
+            {
+                "request_id": UUID(rejected["message_id"]),
+                "run_id": run_id,
+                "scope": "telemetry",
+            },
+        )
+        assert receipt is None
+
+    assert (await client.get(f"/api/v1/runs/{run_id}")).json()["status"] == original
+
+
+@pytest.mark.anyio
+async def test_preexisting_false_status_receipt_cannot_confirm_failure(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    from board.db.idempotency import claim_receipts
+
+    run_id = await create_run(test_session_factory)
+    url = "/api/v1/telemetry"
+    completed = await make_message(
+        run_id, "run.status", {"status": "completed"}, datetime.now(UTC)
+    )
+    assert (await client.post(url, json=completed)).status_code == 200
+
+    failed = await make_message(
+        run_id, "run.status", {"status": "failed"}, datetime.now(UTC)
+    )
+    receipt = processor.envelope_receipt(
+        TelemetryMessage.model_validate(failed), RunStatus(status="failed")
+    )
+    async with test_session_factory.begin() as session:
+        assert await claim_receipts(session, [receipt]) == ["committed"]
+
+    assert (await client.post(url, json=failed)).status_code == 409
+    assert (await client.get(f"/api/v1/runs/{run_id}")).json()["status"] == "completed"
+
+
+@pytest.mark.anyio
+async def test_failed_status_after_lost_completion_ack_is_rejected(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    run_id = await create_run(test_session_factory)
+    url = "/api/v1/telemetry"
+    completion = await make_message(
+        run_id, "run.status", {"status": "completed"}, datetime.now(UTC)
+    )
+    worker: TelemetryWorker = main.app.state.telemetry_worker
+    committed = asyncio.Event()
+    release_response = asyncio.Event()
+    original = processor.persist_status
+
+    async def delay_acknowledgement(
+        factory: async_sessionmaker[AsyncSession],
+        message: TelemetryMessage,
+        payload: RunStatus,
+    ):
+        result = await original(factory, message, payload)
+        committed.set()
+        await release_response.wait()
+        return result
+
+    monkeypatch.setattr(processor, "persist_status", delay_acknowledgement)
+    monkeypatch.setattr(worker, "batch_size", 1)
+    monkeypatch.setattr(main, "COMMIT_TIMEOUT", 0.25)
+
+    request = asyncio.create_task(client.post(url, json=completion))
+    try:
+        await asyncio.wait_for(committed.wait(), 2)
+        assert (await client.get(f"/api/v1/runs/{run_id}")).json()[
+            "status"
+        ] == "completed"
+        assert (await request).status_code == 503
+    finally:
+        release_response.set()
+
+    await asyncio.wait_for(worker.join(), 2)
+    monkeypatch.setattr(main, "COMMIT_TIMEOUT", 2.0)
+
+    failure = await make_message(
+        run_id, "run.status", {"status": "failed"}, datetime.now(UTC)
+    )
+    assert (await client.post(url, json=failure)).status_code == 409
+
+    replay = await client.post(url, json=completion)
+    assert replay.status_code == 200 and replay.json()["duplicate"]
+    assert (await client.get(f"/api/v1/runs/{run_id}")).json()["status"] == "completed"
