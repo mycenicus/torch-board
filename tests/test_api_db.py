@@ -4,7 +4,7 @@ from uuid import uuid4
 
 import pytest
 from httpx2 import ASGITransport, AsyncClient
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import AsyncAdaptedQueuePool
@@ -106,7 +106,10 @@ async def test_lifespan_calls_create_all_only_for_in_memory(
         db_url = f"sqlite+aiosqlite:///{tmp_path / 'file_mode.db'}"
     engine = configure_database(monkeypatch, db_url)
 
-    mock_create_all = MagicMock()
+    if not expect_create_all:
+        async with engine.begin() as conn:
+            await conn.run_sync(database.TelemetryBase.metadata.create_all)
+    mock_create_all = MagicMock(wraps=database.TelemetryBase.metadata.create_all)
     monkeypatch.setattr(database.TelemetryBase.metadata, "create_all", mock_create_all)
 
     try:
@@ -214,27 +217,66 @@ async def test_in_memory_sessions_have_isolated_commit_and_rollback(
 
 
 @pytest.mark.anyio
-async def test_file_db_skips_create_all_and_expects_alembic(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("stale_schema", [False, True])
+async def test_file_db_rejects_missing_or_stale_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stale_schema: bool
 ) -> None:
     db_file = tmp_path / "test_file_mode.db"
     engine = configure_database(monkeypatch, f"sqlite+aiosqlite:///{db_file}")
 
     try:
+        if stale_schema:
+            async with engine.begin() as conn:
+                await conn.run_sync(database.TelemetryBase.metadata.create_all)
+                await conn.execute(
+                    text("ALTER TABLE ingestion_receipt DROP COLUMN confirmed_status")
+                )
+
+        with pytest.raises(
+            RuntimeError, match="Database schema is unavailable or incompatible"
+        ):
+            async with main.app.router.lifespan_context(main.app):
+                pytest.fail("Incompatible database must not start the worker")
+
+        async with engine.connect() as conn:
+            if not stale_schema:
+                assert (
+                    await conn.run_sync(
+                        lambda sync_conn: inspect(sync_conn).get_table_names()
+                    )
+                    == []
+                )
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("worker_stopped", [False, True])
+async def test_health_rejects_unready_worker_or_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, worker_stopped: bool
+) -> None:
+    engine = configure_database(
+        monkeypatch, f"sqlite+aiosqlite:///{tmp_path / 'health.db'}"
+    )
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(database.TelemetryBase.metadata.create_all)
         async with (
             main.app.router.lifespan_context(main.app),
             AsyncClient(
-                transport=ASGITransport(app=main.app, raise_app_exceptions=False),
-                base_url="http://test",
+                transport=ASGITransport(app=main.app), base_url="http://test"
             ) as client,
         ):
-            async with engine.connect() as conn:
-                tables = await conn.run_sync(
-                    lambda sync_conn: inspect(sync_conn).get_table_names()
-                )
-            assert tables == []
-
-            response = await client.get(f"/api/v1/runs/{uuid4()}")
-            assert response.status_code == 500
+            assert (await client.get("/api/v1/health")).status_code == 200
+            if worker_stopped:
+                await main.app.state.telemetry_worker.stop()
+            else:
+                async with engine.begin() as conn:
+                    await conn.execute(
+                        text(
+                            "ALTER TABLE ingestion_receipt DROP COLUMN confirmed_status"
+                        )
+                    )
+            assert (await client.get("/api/v1/health")).status_code == 503
     finally:
         await engine.dispose()
