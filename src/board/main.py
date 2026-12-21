@@ -22,6 +22,7 @@ from fastapi import (
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from board.api.schemas import (
@@ -33,7 +34,12 @@ from board.api.schemas import (
     RunRequest,
     RunResponse,
 )
-from board.db.database import IS_IN_MEMORY_DB, AsyncSessionLocal, get_db
+from board.db.database import (
+    IS_IN_MEMORY_DB,
+    AsyncSessionLocal,
+    check_database_schema,
+    get_db,
+)
 from board.db.models import Experiment, MetricFloat, Run
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.processor import process_telemetry_messages
@@ -64,6 +70,18 @@ async def lifespan(app: FastAPI):
             raise
 
     session_factory = getattr(app.state, "session_factory", AsyncSessionLocal)
+    try:
+        async with session_factory() as session:
+            await check_database_schema(session)
+    except SQLAlchemyError as exc:
+        if database_keepalive is not None:
+            await database_keepalive.close()
+        raise RuntimeError(
+            "Database schema is unavailable or incompatible. "
+            "Initialize a compatible database with 'uv run alembic upgrade head'. "
+            "For a retired development schema, use a fresh database file."
+        ) from exc
+
     ws_connection_manager = WebSocketsManager()
     app.state.ws_connection_manager = ws_connection_manager
 
@@ -165,8 +183,18 @@ async def validation_error(_request: Request, exc: RequestValidationError) -> Re
 @app.get("/api/v1/health")
 async def health(request: Request, session: SessionDep) -> dict[str, object]:
     worker: TelemetryWorker = request.app.state.telemetry_worker
-    await session.execute(select(1))
-    return {"status": "ok", "telemetry_worker_running": worker.is_running}
+    if not worker.is_running or worker.stopping:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Telemetry worker unavailable"
+        )
+    try:
+        await check_database_schema(session)
+    except SQLAlchemyError as exc:
+        logger.exception("Database readiness check failed")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "Database unavailable or incompatible"
+        ) from exc
+    return {"status": "ok", "telemetry_worker_running": True}
 
 
 @app.post("/api/v1/telemetry", status_code=status.HTTP_200_OK)
