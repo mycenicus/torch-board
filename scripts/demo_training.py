@@ -37,10 +37,10 @@ def post_json(path: str, body: dict[str, object]) -> dict[str, object]:
 def send_event(
     run_id: str, sequence: int, event_type: str, payload: dict[str, object]
 ) -> None:
-    post_json(
+    response = post_json(
         "/api/v1/telemetry",
         {
-            "protocol_version": "0.2",
+            "protocol_version": "0.3",
             "message_id": str(uuid4()),
             "timestamp": datetime.now(UTC).isoformat(),
             "run_id": run_id,
@@ -55,6 +55,8 @@ def send_event(
             "extensions": {},
         },
     )
+    if response.get("status") != "committed":
+        raise RuntimeError("Server did not confirm the telemetry commit")
 
 
 def mark_run_failed(run_id: str, sequence: int) -> bool:
