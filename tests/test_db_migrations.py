@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import create_engine, make_url
 
@@ -57,6 +58,8 @@ def test_fresh_db_gets_upgraded(alembic_config: Config):
     assert "experiment" in table_names
     assert "run" in table_names
     assert "alembic_version" in table_names
+    assert "metric" in table_names
+    assert "ingestion_receipt" in table_names
 
 
 def test_upgrade_creates_correct_schema(alembic_config: Config):
@@ -69,6 +72,14 @@ def test_upgrade_creates_correct_schema(alembic_config: Config):
 
     try:
         inspector = inspect(engine)
+
+        assert inspector.get_pk_constraint("ingestion_receipt")[
+            "constrained_columns"
+        ] == ["request_id", "run_id", "scope"]
+        assert any(
+            index["column_names"] == ["run_id", "scope", "request_id"]
+            for index in inspector.get_indexes("ingestion_receipt")
+        )
 
         # Check the Run primary key
         primary_key = inspector.get_pk_constraint("run")
@@ -114,6 +125,8 @@ def test_downgrade_removes_schema(alembic_config: Config):
 
     assert "experiment" not in table_names
     assert "run" not in table_names
+    assert "metric" not in table_names
+    assert "ingestion_receipt" not in table_names
 
 
 def test_upgrade_after_downgrade(alembic_config: Config):
@@ -135,8 +148,8 @@ def test_no_pending_migrations(alembic_config: Config):
     command.check(alembic_config)
 
 
-def test_upgrade_preserves_existing_metric_rows(alembic_config: Config) -> None:
-    command.upgrade(alembic_config, "97ac57b0b5da")
+def test_initial_schema_preserves_monotonic_metric_ids(alembic_config: Config) -> None:
+    command.upgrade(alembic_config, "head")
     url = alembic_config.get_main_option("sqlalchemy.url")
     assert url
     engine = create_engine(make_url(url).set(drivername="sqlite+pysqlite"))
@@ -155,14 +168,12 @@ def test_upgrade_preserves_existing_metric_rows(alembic_config: Config) -> None:
             )
             conn.execute(
                 text(
-                    "INSERT INTO metric (id, run_id, name, value, step, recorded_at) "
-                    "SELECT 9, id, 'loss', 0.5, 1, CURRENT_TIMESTAMP FROM run "
-                    "UNION ALL SELECT 10, id, 'loss', :infinity, 2, CURRENT_TIMESTAMP FROM run"
-                ),
-                {"infinity": float("inf")},
+                    "INSERT INTO metric (id, run_id, name, value, nonfinite, step, recorded_at) "
+                    "SELECT 9, id, 'loss', 0.5, 0, 1, CURRENT_TIMESTAMP FROM run "
+                    "UNION ALL SELECT 10, id, 'loss', NULL, 2, 2, CURRENT_TIMESTAMP FROM run"
+                )
             )
 
-        command.upgrade(alembic_config, "head")
         with engine.begin() as conn:
             assert conn.execute(
                 text("SELECT id, value, nonfinite FROM metric ORDER BY id")
@@ -177,3 +188,10 @@ def test_upgrade_preserves_existing_metric_rows(alembic_config: Config) -> None:
             assert new_id > 10
     finally:
         engine.dispose()
+
+
+def test_single_initial_revision(alembic_config: Config):
+    script = ScriptDirectory.from_config(alembic_config)
+    revisions = list(script.walk_revisions())
+    assert len(revisions) == 1
+    assert revisions[0].down_revision is None

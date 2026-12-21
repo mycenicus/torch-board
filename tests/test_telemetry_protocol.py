@@ -21,6 +21,8 @@ def source() -> TelemetrySource:
 @pytest.fixture
 def message_data(source: TelemetrySource) -> dict[str, Any]:
     return {
+        "protocol_version": "0.3",
+        "message_id": uuid4().hex,
         "run_id": uuid4().hex,
         "source": source.model_dump(),
         "sequence": 1,
@@ -42,7 +44,7 @@ def message_data(source: TelemetrySource) -> dict[str, Any]:
 def test_create_telemetry_message(message_data: dict[str, Any]):
     message = TelemetryMessage.model_validate(message_data)
 
-    assert message.protocol_version == "0.2"
+    assert message.protocol_version == "0.3"
     assert message.sequence == 1
     assert message.event_type == "metrics.batch"
     assert message.payload["step"] == 0
@@ -57,11 +59,11 @@ def test_is_frozen(message_data: dict[str, Any]):
         message.sequence = 10  # pyrefly: ignore [read-only]
 
 
-def test_message_id_is_generated(message_data: dict[str, Any]):
+def test_message_id_is_preserved(message_data: dict[str, Any]):
     first = TelemetryMessage.model_validate(message_data)
     second = TelemetryMessage.model_validate(message_data)
 
-    assert first.message_id != second.message_id
+    assert first.message_id == second.message_id == UUID(message_data["message_id"])
 
 
 def test_timestamp_is_timezone_aware(message_data: dict[str, Any]):
@@ -163,3 +165,15 @@ def test_extensions_are_supported(message_data: dict[str, Any]):
     message = TelemetryMessage.model_validate(message_data)
 
     assert message.extensions["experiment_id"] == "experiment-001"
+
+
+def test_commit_protocol_requires_a_client_message_id(message_data: dict[str, Any]):
+    message_data.pop("message_id")
+
+    with pytest.raises(ValidationError, match="message_id"):
+        TelemetryMessage.model_validate(message_data)
+
+    message_id = uuid4()
+    message_data["message_id"] = str(message_id)
+    message = TelemetryMessage.model_validate(message_data)
+    assert message.message_id == message_id

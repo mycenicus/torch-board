@@ -26,6 +26,8 @@ def source() -> TelemetrySource:
 @pytest.fixture
 def message_data(source: TelemetrySource) -> dict[str, object]:
     return {
+        "protocol_version": "0.3",
+        "message_id": uuid4().hex,
         "run_id": uuid4().hex,
         "source": source.model_dump(),
         "sequence": 1,
@@ -100,6 +102,7 @@ def test_telemetry_server_accepts_message(message: TelemetryMessage):
             f"{url}/api/v1/telemetry", json=message.model_dump(mode="json"), timeout=5
         )
         assert response.status_code == 200
+        assert response.json()["status"] == "committed"
 
     finally:
         server.terminate()
