@@ -5,6 +5,10 @@ The initial revision was updated before release, so a database already
 stamped with its revision can have an outdated schema. Preserve those
 database files separately if their historical data is needed.
 
+The backend checks the required tables and columns during startup and
+will fail with a migration error if the schema is missing or incompatible.
+The health endpoint also verifies the schema and worker readiness.
+
 Run Alembic from the repository root with the same `DATABASE_URL` as the
 backend, for example:
 

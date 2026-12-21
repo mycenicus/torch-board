@@ -95,6 +95,7 @@ presents its telemetry.
 - Both await commit and deduplicate retries using per-run, per-endpoint receipts. A status receipt records the status confirmed in the transaction, so an exact replay succeeds even after the run advances. Conflicting or unconfirmed status receipts return HTTP 409.
 - A shared worker waits up to 10 ms or collects 200 requests, and partitions metric transactions at 10,000 samples.
 - WebSocket updates follow commit. Reconnecting clients fetch missed rows by increasing metric ID over HTTP.
+- Startup validates mapped tables and columns before starting the worker. The health endpoint returns HTTP 503 when the worker or database schema is unavailable.
 - SQLite supports concurrent reads and the single writer through WAL mode. The in-process queue and WebSocket manager require a single backend process.
 
 See the [database migration guide](../src/board/db/alembic/README.md) for initialization and schema upgrades.

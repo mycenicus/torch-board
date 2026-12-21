@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Any, override
 from uuid import uuid4
 
-from sqlalchemy import Dialect, event
+from sqlalchemy import Dialect, event, select
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -135,6 +135,12 @@ AsyncSessionLocal = async_sessionmaker(bind=engine, expire_on_commit=False)
 
 class TelemetryBase(DeclarativeBase):
     pass
+
+
+async def check_database_schema(session: AsyncSession) -> None:
+    """Check that all application tables and mapped columns can be queried."""
+    for table in TelemetryBase.metadata.sorted_tables:
+        await session.execute(select(table).limit(0))
 
 
 async def get_db() -> AsyncGenerator[AsyncSession]:
