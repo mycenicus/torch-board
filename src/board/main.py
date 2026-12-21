@@ -116,6 +116,12 @@ async def wait_for_commit(awaitable: Awaitable[WriteResult]) -> bool:
             status.HTTP_409_CONFLICT, "idempotency key reused with a different request"
         )
 
+    if result == "status_conflict":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Requested run status conflicts with the current run state",
+        )
+
     if result == "validation_error":
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "Invalid telemetry payload"
@@ -168,11 +174,6 @@ async def health(request: Request, session: SessionDep) -> dict[str, object]:
 async def receive_telemetry(
     message: TelemetryMessage, request: Request
 ) -> dict[str, str | bool]:
-    if "message_id" not in message.model_fields_set:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_CONTENT, "message_id is required"
-        )
-
     if message.event_type not in {"metrics.batch", "run.status"}:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "Unsupported telemetry event type"
@@ -191,9 +192,7 @@ async def receive_telemetry(
         )
 
     worker: TelemetryWorker = request.app.state.telemetry_worker
-
     duplicate = await wait_for_commit(worker.submit_telemetry(message, payload))
-
     return {
         "status": "committed",
         "message_id": str(message.message_id),

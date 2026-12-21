@@ -21,6 +21,7 @@ WriteResult = Literal[
     "committed",
     "duplicate",
     "conflict",
+    "status_conflict",
     "missing_run",
     "unavailable",
     "internal_error",
@@ -180,7 +181,7 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
         self.flush_interval: float = flush_interval
 
     def submit(self, message: TelemetryMessage) -> None:
-        """Add a message without waiting for queue capacity"""
+        """Enqueue an internal message for processing."""
         self.submit_many([message])
 
     async def submit_metrics(

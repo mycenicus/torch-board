@@ -42,11 +42,18 @@ class UnknownRunError(Exception):
     """Raised when Run is not found in DB."""
 
 
+class RunStatusConflictError(Exception):
+    """The run's current state prevents confirming the requested transition."""
+
+
 def finish(item: TelemetryItem, outcome: WriteResult) -> None:
-    if isinstance(item, (PendingTelemetry, PendingMetrics)):
-        item.finish(outcome)
-    elif outcome not in {"committed", "duplicate"}:
-        logger.warning("Telemetry message %s: %s", item.message_id, outcome)
+    match item:
+        case PendingMetrics():
+            item.finish(outcome)
+        case PendingTelemetry():
+            item.finish(outcome)
+        case TelemetryMessage() if outcome not in {"committed", "duplicate"}:
+            logger.warning("Telemetry message %s: %s", item.message_id, outcome)
 
 
 def envelope_receipt(
@@ -190,6 +197,9 @@ async def _process_status(
         outcome, record = await persist_status(
             session_factory, write.message, write.payload
         )
+    except RunStatusConflictError:
+        finish(item, "status_conflict")
+        return
     except Exception as exc:
         logger.exception("Failed to persist run status")
         finish(item, persistence_error(exc))
@@ -267,15 +277,23 @@ async def persist_status(
 ) -> tuple[TelemetryReceiptOutcome, RunResponse | None]:
     async with session_factory.begin() as session:
         (outcome,) = await claim_receipts(session, [envelope_receipt(message, payload)])
-        if outcome != "committed":
+        if outcome not in {"committed", "duplicate"}:
             return outcome, None
 
         run = await session.get(Run, message.run_id)
         if run is None:
             raise UnknownRunError(f"Run {message.run_id} does not exist")
 
-        if not _apply_status(run, message, payload):
-            return "committed", None
+        if run.status == payload.status:
+            return outcome, None
+
+        if outcome == "duplicate" or run.status in ("completed", "failed"):
+            # Raising inside the transaction also rolls back a newly claimed receipt.
+            raise RunStatusConflictError(
+                f"Run {run.id} is {run.status}; cannot confirm {payload.status}"
+            )
+
+        _apply_status(run, message, payload)
 
         await session.flush()
         record = RunResponse.model_validate(run)
@@ -283,15 +301,11 @@ async def persist_status(
     return "committed", record
 
 
-def _apply_status(run: Run, message: TelemetryMessage, payload: RunStatus) -> bool:
-    """Apply a lifecycle transition and report whether the run changed."""
-    if run.status in ("completed", "failed") or run.status == payload.status:
-        return False
-
+def _apply_status(run: Run, message: TelemetryMessage, payload: RunStatus) -> None:
+    """Apply a lifecycle transition that has already been checked."""
     run.status = payload.status
     timestamp = message.timestamp.astimezone(UTC)
     if payload.status == "running":
         run.started_at = timestamp
     else:
         run.finished_at = timestamp
-    return True
