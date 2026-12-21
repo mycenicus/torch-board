@@ -3,8 +3,10 @@ from uuid import uuid4
 
 import pytest
 from httpx2 import ASGITransport, AsyncClient
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from board import main
+from board.db.database import TelemetryBase
 from board.telemetry.protocol import TelemetryMessage
 from board.telemetry.schemas import MetricBatch, RunStatus
 from board.telemetry.worker import PendingTelemetry, TelemetryItem, WriteResult
@@ -29,13 +31,22 @@ async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]
     monkeypatch.setattr(main, "process_telemetry_messages", ignore_persistence)
 
     app = main.app
-    async with (
-        app.router.lifespan_context(app),
-        AsyncClient(
-            transport=ASGITransport(app=app), base_url="http://test"
-        ) as test_client,
-    ):
-        yield test_client
+    engine = create_async_engine("sqlite+aiosqlite://")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(TelemetryBase.metadata.create_all)
+        monkeypatch.setattr(
+            app.state, "session_factory", async_sessionmaker(engine), raising=False
+        )
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as test_client,
+        ):
+            yield test_client
+    finally:
+        await engine.dispose()
 
 
 def valid_message():
@@ -134,6 +145,7 @@ async def test_rejects_metrics_that_cannot_be_stored(
         ("validation_error", 422),
         ("internal_error", 500),
         ("status_conflict", 409),
+        ("run_closed", 409),
     ],
 )
 async def test_failed_worker_result_is_not_acknowledged(
@@ -175,4 +187,21 @@ async def test_commit_envelope_without_id_is_rejected(client: AsyncClient):
 
     response = await client.post("/api/v1/telemetry", json=body)
 
+    assert response.status_code == 422
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "timestamp", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00"]
+)
+@pytest.mark.parametrize("event_type", ["metrics.batch", "run.status"])
+async def test_timestamp_outside_utc_range_is_rejected(
+    client: AsyncClient, timestamp: str, event_type: str
+):
+    message = valid_message()
+    message["timestamp"] = timestamp
+    message["event_type"] = event_type
+    if event_type == "run.status":
+        message["payload"] = {"status": "running"}
+    response = await client.post("/api/v1/telemetry", json=message)
     assert response.status_code == 422

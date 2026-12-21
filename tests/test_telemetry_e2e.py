@@ -1216,3 +1216,139 @@ async def test_failed_status_after_lost_completion_ack_is_rejected(
     replay = await client.post(url, json=completion)
     assert replay.status_code == 200 and replay.json()["duplicate"]
     assert (await client.get(f"/api/v1/runs/{run_id}")).json()["status"] == "completed"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("terminal_status", ["completed", "failed"])
+async def test_terminal_run_rejects_new_metrics_and_accepts_committed_retries(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    direct: bool,
+    terminal_status: str,
+):
+    run_id = await create_run(test_session_factory)
+    key = uuid4()
+    first = await send_sample(client, run_id, key, direct)
+    assert first.status_code in (200, 201)
+    assert first.json()["duplicate"] is False
+
+    terminal = await make_message(
+        run_id, "run.status", {"status": terminal_status}, datetime.now(UTC)
+    )
+    assert (await client.post("/api/v1/telemetry", json=terminal)).status_code == 200
+
+    retry = await send_sample(client, run_id, key, direct)
+    assert retry.status_code == 200 and retry.json()["duplicate"]
+    conflict = await send_sample(client, run_id, key, direct, value=0.9)
+    assert conflict.status_code == 409
+
+    late_key = uuid4()
+    # Two copies of a new request in one flush must both be rejected.
+    worker: TelemetryWorker = main.app.state.telemetry_worker
+    worker.batch_size = 2
+    replies = await asyncio.gather(
+        send_sample(client, run_id, late_key, direct, step=2),
+        send_sample(client, run_id, late_key, direct, step=2),
+    )
+    assert all(response.status_code == 409 for response in replies)
+    assert all(
+        response.json()["detail"] == "Run is closed to new metrics"
+        for response in replies
+    )
+
+    async with test_session_factory() as session:
+        receipt = await session.get(
+            IngestionReceipt, (late_key, run_id, "metrics" if direct else "telemetry")
+        )
+        assert receipt is None
+    assert len((await client.get(f"/api/v1/runs/{run_id}/metrics")).json()) == 1
+
+
+@pytest.mark.anyio
+async def test_mixed_flush_accepts_open_run_and_rejects_closed_run(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    closed = await create_run(test_session_factory)
+    opened = await create_run(test_session_factory)
+    terminal = await make_message(
+        closed, "run.status", {"status": "completed"}, datetime.now(UTC)
+    )
+    assert (await client.post("/api/v1/telemetry", json=terminal)).status_code == 200
+    worker: TelemetryWorker = main.app.state.telemetry_worker
+    worker.batch_size = 2
+
+    rejected, accepted = await asyncio.gather(
+        send_sample(client, closed, uuid4(), True),
+        send_sample(client, opened, uuid4(), False),
+    )
+    assert rejected.status_code == 409
+    assert accepted.status_code == 200
+    assert (await client.get(f"/api/v1/runs/{closed}/metrics")).json() == []
+    assert len((await client.get(f"/api/v1/runs/{opened}/metrics")).json()) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("direct", [True, False])
+@pytest.mark.parametrize("boolean_value", [True, False])
+async def test_boolean_metric_is_rejected(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    direct: bool,
+    boolean_value: bool,
+):
+    run_id = await create_run(test_session_factory)
+    response = await send_sample(client, run_id, uuid4(), direct, value=boolean_value)
+    assert response.status_code == 422
+    assert (await client.get(f"/api/v1/runs/{run_id}/metrics")).json() == []
+
+
+@pytest.mark.anyio
+async def test_metric_claim_checks_status_after_concurrent_terminal_commit(
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    from board.db.idempotency import make_receipt
+
+    run_id = await create_run(test_session_factory)
+    payload = RunMetricsRequest.model_validate(metric_body(1))
+    receipt = make_receipt(run_id, "metrics", uuid4(), payload.model_dump())
+    write = MetricWrite(receipt, payload, datetime.now(UTC))
+    engine = test_session_factory.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    inserting = asyncio.Event()
+
+    def observe_insert(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.startswith("INSERT INTO ingestion_receipt"):
+            inserting.set()
+
+    event.listen(engine.sync_engine, "before_cursor_execute", observe_insert)
+    pending = None
+    try:
+        async with test_session_factory.begin() as session:
+            run = await session.get(Run, run_id)
+            assert run is not None
+            run.status = "completed"
+            await session.flush()
+            # The second transaction can read the old status in WAL mode, but
+            # its receipt insert must wait for this terminal write to commit.
+            pending = asyncio.create_task(
+                persist_metrics(test_session_factory, [write])
+            )
+            await asyncio.wait_for(inserting.wait(), 2)
+
+        outcomes, records = await asyncio.wait_for(pending, 2)
+        assert outcomes == ["run_closed"]
+        assert records == []
+        async with test_session_factory() as session:
+            assert (
+                await session.get(
+                    IngestionReceipt, (receipt.request_id, run_id, receipt.scope)
+                )
+                is None
+            )
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", observe_insert)
+        if pending is not None and not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
