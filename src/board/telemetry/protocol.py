@@ -2,11 +2,11 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from typing import Any, Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-PROTOCOL_VERSION = "0.2"
+PROTOCOL_VERSION = "0.3"
 
 
 class StrictModel(BaseModel):
@@ -33,9 +33,9 @@ class TelemetryMessage(StrictModel):
     Data lives in payload
     """
 
-    protocol_version: Literal["0.2"] = PROTOCOL_VERSION
+    protocol_version: Literal["0.3"]
 
-    message_id: UUID = Field(default_factory=uuid4)
+    message_id: UUID
     timestamp: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     run_id: UUID  # The database Run
