@@ -35,8 +35,9 @@ function parseMetricUpdate(raw: string, expectedRunId: string): MetricFloat | nu
       typeof metric.run_id !== "string" ||
       metric.run_id !== expectedRunId ||
       typeof metric.name !== "string" ||
-      typeof metric.value !== "number" ||
-      !Number.isFinite(metric.value) ||
+      (metric.value === null
+        ? metric.nonfinite !== 1 && metric.nonfinite !== 2 && metric.nonfinite !== 3
+        : typeof metric.value !== "number" || !Number.isFinite(metric.value)) ||
       !Number.isSafeInteger(metric.step) ||
       typeof metric.recorded_at !== "string"
     ) {

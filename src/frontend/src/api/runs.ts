@@ -18,7 +18,8 @@ export interface MetricFloat {
   id: number;
   run_id: UUID4;
   name: string;
-  value: number;
+  value: number | null;
+  nonfinite?: 0 | 1 | 2 | 3;
   step: number;
   recorded_at: string;
 }

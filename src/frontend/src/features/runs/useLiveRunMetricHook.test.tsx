@@ -155,12 +155,14 @@ describe("useLiveRunMetrics", () => {
     await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1), metric(2, 2, 0.2)]));
   });
 
-  it("ignores malformed JSON, invalid values, and events for another run", async () => {
+  it("accepts encoded metric gaps and rejects malformed or unrelated events", async () => {
     const { queryClient, result } = renderLiveHook();
     const socket = MockWebSocket.instances[0];
 
     act(() => socket.open());
     await waitFor(() => expect(result.current).toBe("live"));
+
+    const gap: MetricFloat = { ...metric(5), value: null, nonfinite: 1 };
 
     act(() => {
       socket.sendMessage("{");
@@ -186,9 +188,10 @@ describe("useLiveRunMetrics", () => {
           metric: { ...metric(4), run_id: parseUUID4("b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12") },
         }),
       );
+      socket.sendMessage(metricUpdate(gap));
     });
 
-    expect(queryClient.getQueryData<MetricFloat[]>(metricsKey) ?? []).toEqual([]);
+    await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([gap]));
   });
 
   it("pages recovery, merges each page and buffer once, and resumes from the highest merged ID", async () => {
