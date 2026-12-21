@@ -13,7 +13,7 @@ test:
 	$(MAKE) test-backend test-frontend
 
 test-backend:
-	uv run pytest
+	uv run pytest tests/
 
 test-frontend:
 	npm --prefix src/frontend test

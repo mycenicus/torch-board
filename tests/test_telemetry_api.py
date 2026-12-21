@@ -5,7 +5,9 @@ import pytest
 from httpx2 import ASGITransport, AsyncClient
 
 from board import main
-from board.telemetry.worker import TelemetryItem
+from board.telemetry.protocol import TelemetryMessage
+from board.telemetry.schemas import MetricBatch, RunStatus
+from board.telemetry.worker import PendingTelemetry, TelemetryItem, WriteResult
 
 
 @pytest.fixture
@@ -16,9 +18,12 @@ def anyio_backend() -> str:
 @pytest.fixture
 async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]:
     async def ignore_persistence(
-        _messages: list[TelemetryItem], **_kwargs: object
+        messages: list[TelemetryItem], **_kwargs: object
     ) -> None:
-        pass
+        for item in messages:
+            assert isinstance(item, PendingTelemetry)
+            assert isinstance(item.payload, MetricBatch)
+            item.finish("committed")
 
     # Startup captures the handler when it constructs the worker.
     monkeypatch.setattr(main, "process_telemetry_messages", ignore_persistence)
@@ -36,6 +41,7 @@ async def client(monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[AsyncClient]
 def valid_message():
     return {
         "run_id": uuid4().hex,
+        "message_id": uuid4().hex,
         "sequence": 1,
         "event_type": "metrics.batch",
         "source": {
@@ -64,8 +70,8 @@ async def test_receive_telemetry(client: AsyncClient):
         json=valid_message(),
     )
 
-    assert response.status_code == 202
-    assert response.json()["status"] == "accepted"
+    assert response.status_code == 200
+    assert response.json()["status"] == "committed"
     assert "message_id" in response.json()
 
 
@@ -117,3 +123,26 @@ async def test_rejects_metrics_that_cannot_be_stored(
     payload["payload"] = {"step": step, "metrics": [{"name": name, "value": 0.5}]}
     response = await client.post("/api/v1/telemetry", json=payload)
     assert response.status_code == 422
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [("unavailable", 503), ("validation_error", 422), ("internal_error", 500)],
+)
+async def test_failed_worker_result_is_not_acknowledged(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: WriteResult,
+    expected_status: int,
+):
+    async def fail_submission(
+        _message: TelemetryMessage, _payload: MetricBatch | RunStatus
+    ) -> WriteResult:
+        return outcome
+
+    monkeypatch.setattr(
+        main.app.state.telemetry_worker, "submit_telemetry", fail_submission
+    )
+    response = await client.post("/api/v1/telemetry", json=valid_message())
+    assert response.status_code == expected_status
