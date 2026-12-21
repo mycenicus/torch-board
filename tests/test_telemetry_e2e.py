@@ -1035,9 +1035,112 @@ async def test_conflicting_terminal_status_is_never_acknowledged(
 
 
 @pytest.mark.anyio
+async def test_application_default_flush_interval(client: AsyncClient):
+    assert main.app.state.telemetry_worker.flush_interval == 0.01
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("terminal_status", ["completed", "failed"])
+async def test_committed_running_status_can_be_retried_after_terminal_status(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    terminal_status: str,
+):
+    run_id = await create_run(test_session_factory)
+    url = "/api/v1/telemetry"
+    published: list[str] = []
+
+    async def publish_status(_run_id: UUID, record: dict[str, object]) -> None:
+        published.append(str(record["status"]))
+
+    monkeypatch.setattr(
+        main.app.state.ws_connection_manager, "publish_run_status", publish_status
+    )
+    running = await make_message(
+        run_id, "run.status", {"status": "running"}, datetime.now(UTC)
+    )
+    matching = {**running, "message_id": str(uuid4())}
+    terminal = await make_message(
+        run_id, "run.status", {"status": terminal_status}, datetime.now(UTC)
+    )
+
+    for message in (running, matching, terminal):
+        response = await client.post(url, json=message)
+        assert response.status_code == 200
+        assert response.json()["duplicate"] is False
+
+    original = (await client.get(f"/api/v1/runs/{run_id}")).json()
+    for message in (running, matching, terminal):
+        response = await client.post(url, json=message)
+        assert response.status_code == 200
+        assert response.json()["duplicate"] is True
+
+    # A changed payload with the same ID must still be rejected.
+    conflicting = {**running, "payload": {"status": terminal_status}}
+    assert (await client.post(url, json=conflicting)).status_code == 409
+
+    assert (await client.get(f"/api/v1/runs/{run_id}")).json() == original
+    assert original["status"] == terminal_status
+    await main.app.state.telemetry_worker.join()
+    assert published == ["running", terminal_status]
+
+    async with test_session_factory() as session:
+        for message, expected_status in (
+            (running, "running"),
+            (matching, "running"),
+            (terminal, terminal_status),
+        ):
+            receipt = await session.get(
+                IngestionReceipt, (UUID(message["message_id"]), run_id, "telemetry")
+            )
+            assert receipt is not None
+            assert receipt.confirmed_status == expected_status
+
+
+@pytest.mark.anyio
+async def test_status_confirmation_rolls_back_with_failed_transaction(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    run_id = await create_run(test_session_factory)
+    url = "/api/v1/telemetry"
+    message = await make_message(
+        run_id, "run.status", {"status": "running"}, datetime.now(UTC)
+    )
+    key = (UUID(message["message_id"]), run_id, "telemetry")
+    async with test_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "CREATE TRIGGER reject_confirmation "
+                "BEFORE UPDATE OF confirmed_status ON ingestion_receipt "
+                "BEGIN SELECT RAISE(ABORT, 'confirmation rejected'); END"
+            )
+        )
+
+    assert (await client.post(url, json=message)).status_code == 500
+    async with test_session_factory.begin() as session:
+        assert await session.get(IngestionReceipt, key) is None
+        run = await session.get(Run, run_id)
+        assert run is not None and run.status == "pending"
+        await session.execute(text("DROP TRIGGER reject_confirmation"))
+
+    response = await client.post(url, json=message)
+    assert response.status_code == 200
+    assert response.json()["duplicate"] is False
+    async with test_session_factory() as session:
+        receipt = await session.get(IngestionReceipt, key)
+        assert receipt is not None and receipt.confirmed_status == "running"
+        run = await session.get(Run, run_id)
+        assert run is not None and run.status == "running"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("claimed_status", ["failed", "completed"])
 async def test_preexisting_false_status_receipt_cannot_confirm_failure(
     client: AsyncClient,
     test_session_factory: async_sessionmaker[AsyncSession],
+    claimed_status: str,
 ):
     from board.db.idempotency import claim_receipts
 
@@ -1048,16 +1151,17 @@ async def test_preexisting_false_status_receipt_cannot_confirm_failure(
     )
     assert (await client.post(url, json=completed)).status_code == 200
 
-    failed = await make_message(
-        run_id, "run.status", {"status": "failed"}, datetime.now(UTC)
+    claimed = await make_message(
+        run_id, "run.status", {"status": claimed_status}, datetime.now(UTC)
     )
     receipt = processor.envelope_receipt(
-        TelemetryMessage.model_validate(failed), RunStatus(status="failed")
+        TelemetryMessage.model_validate(claimed),
+        RunStatus.model_validate({"status": claimed_status}),
     )
     async with test_session_factory.begin() as session:
         assert await claim_receipts(session, [receipt]) == ["committed"]
 
-    assert (await client.post(url, json=failed)).status_code == 409
+    assert (await client.post(url, json=claimed)).status_code == 409
     assert (await client.get(f"/api/v1/runs/{run_id}")).json()["status"] == "completed"
 
 

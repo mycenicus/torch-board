@@ -44,6 +44,7 @@ async def test_create_worker():
 
     assert worker.queue_maxsize == 2
     assert worker.queue_size == 0
+    assert worker.flush_interval == 0.01
 
 
 @pytest.mark.anyio
