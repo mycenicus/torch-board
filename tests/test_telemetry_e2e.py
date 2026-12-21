@@ -7,17 +7,19 @@ E2E tests
 """
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
-from fastapi import WebSocketDisconnect
+from fastapi import WebSocket, WebSocketDisconnect
 from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import Connection, event, text
 from sqlalchemy.ext.asyncio import (
@@ -29,12 +31,12 @@ from sqlalchemy.ext.asyncio import (
 
 from board import main
 from board.api.schemas import MetricFloatResponse, RunMetricsRequest
-from board.db.database import TelemetryBase, get_db
-from board.db.models import Experiment, MetricFloat, Run
+from board.db.database import TelemetryBase, configure_sqlite_engine_runtime, get_db
+from board.db.models import Experiment, IngestionReceipt, MetricFloat, Run
 from board.db.writer import MetricWrite, persist_metrics
 from board.telemetry import processor
 from board.telemetry.connections import WebSocketsManager
-from board.telemetry.worker import TelemetryWorker
+from board.telemetry.worker import TelemetryItem, TelemetryWorker
 
 
 @pytest.fixture
@@ -52,13 +54,7 @@ async def test_session_factory(
         connect_args={"check_same_thread": False},
     )
 
-    @event.listens_for(engine.sync_engine, "connect")
-    def enable_foreign_keys(connection, _record):
-        cursor = connection.cursor()
-        try:
-            cursor.execute("PRAGMA foreign_keys=ON")
-        finally:
-            cursor.close()
+    configure_sqlite_engine_runtime(engine, file_backed=True)
 
     try:
         async with engine.begin() as conn:
@@ -124,6 +120,7 @@ async def make_message(
 ) -> dict[str, Any]:
     return {
         "run_id": str(run_id),
+        "message_id": str(uuid4()),
         "timestamp": timestamp.isoformat(),
         "sequence": sequence,
         "event_type": event_type,
@@ -273,8 +270,8 @@ async def test_metrics_persisted_through_telemetry_api(
 
     response = await client.post("/api/v1/telemetry", json=message)
 
-    assert response.status_code == 202
-    assert response.json()["status"] == "accepted"
+    assert response.status_code == 200
+    assert response.json()["status"] == "committed"
 
     metrics = await wait_for_metrics(client, run_id, expected_count=2)
 
@@ -313,7 +310,7 @@ async def test_run_lifecycle_persisted_through_telemetry_api(
 
     response = await client.post("/api/v1/telemetry", json=start_message)
 
-    assert response.status_code == 202
+    assert response.status_code == 200
 
     run = await wait_for_run_status(client, run_id, "running")
 
@@ -333,7 +330,7 @@ async def test_run_lifecycle_persisted_through_telemetry_api(
 
     response = await client.post("/api/v1/telemetry", json=finish_message)
 
-    assert response.status_code == 202
+    assert response.status_code == 200
 
     run = await wait_for_run_status(client, run_id, "completed")
 
@@ -363,7 +360,7 @@ async def test_worker_survives_processing_errors_and_unsupported_events(
         json=invalid_run_message,
     )
 
-    assert response.status_code == 202
+    assert response.status_code == 404
 
     # Then send an event type this server does not support.
     unsupported_message = await make_message(
@@ -379,7 +376,7 @@ async def test_worker_survives_processing_errors_and_unsupported_events(
         json=unsupported_message,
     )
 
-    assert response.status_code == 202
+    assert response.status_code == 422
 
     # Finally, send a valid message. If the worker survived both previous
     # messages, these metrics will eventually be available.
@@ -396,7 +393,7 @@ async def test_worker_survives_processing_errors_and_unsupported_events(
 
     response = await client.post("/api/v1/telemetry", json=valid_message)
 
-    assert response.status_code == 202
+    assert response.status_code == 200
 
     metrics = await wait_for_metrics(client, run_id, expected_count=1)
 
@@ -452,13 +449,15 @@ async def test_both_ingestion_routes_share_a_commit(
         )
         async with asyncio.timeout(2):
             first, second = await asyncio.gather(
-                client.post(
-                    f"/api/v1/runs/{run_id}/metrics", json=metric_body(1, value="nan")
+                post_metrics(
+                    client,
+                    f"/api/v1/runs/{run_id}/metrics",
+                    json=metric_body(1, value="nan"),
                 ),
                 client.post("/api/v1/telemetry", json=message),
             )
             assert first.status_code == 201
-            assert second.status_code == 202
+            assert second.status_code == 200
             await worker.join()
         assert commits == 1
     finally:
@@ -477,15 +476,25 @@ async def test_both_ingestion_routes_share_a_commit(
     ]
 
 
+async def post_metrics(
+    client: AsyncClient, url: str, json: object, key: UUID | None = None
+):
+    return await client.post(
+        url, json=json, headers={"Idempotency-Key": str(key or uuid4())}
+    )
+
+
 def metric_body(step: int, name: str = "loss", value: str | float = 0.5):
     return {"step": step, "metrics": [{"name": name, "value": value}]}
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("count", [1, 256])
 async def test_direct_requests_share_one_core_commit(
     client: AsyncClient,
     test_session_factory: async_sessionmaker[AsyncSession],
     monkeypatch: pytest.MonkeyPatch,
+    count: int,
 ):
     run_id = await create_run(test_session_factory)
     worker: TelemetryWorker = main.app.state.telemetry_worker
@@ -507,21 +516,39 @@ async def test_direct_requests_share_one_core_commit(
     try:
         async with asyncio.timeout(2):
             first, second = await asyncio.gather(
-                client.post(url, json=metric_body(1, value="nan")),
-                client.post(url, json=metric_body(2)),
+                post_metrics(
+                    client,
+                    url,
+                    json={
+                        "step": 1,
+                        "metrics": [{"name": "loss", "value": "nan"}] * count,
+                    },
+                ),
+                post_metrics(
+                    client,
+                    url,
+                    json={
+                        "step": 2,
+                        "metrics": [{"name": "loss", "value": 0.5}] * count,
+                    },
+                ),
             )
     finally:
         event.remove(bind.sync_engine, "commit", count_commit)
 
     for response in (first, second):
         assert response.status_code == 201
-        assert response.json() == {"status": "committed", "inserted": 1}
+        assert response.json() == {
+            "status": "committed",
+            "inserted": count,
+            "duplicate": False,
+        }
     assert commits == 1
 
     response = await client.get(url)
     assert [
         (row["step"], row["value"], row["nonfinite"]) for row in response.json()
-    ] == [(1, None, 1), (2, 0.5, 0)]
+    ] == [(1, None, 1)] * count + [(2, 0.5, 0)] * count
 
 
 @pytest.mark.anyio
@@ -558,7 +585,7 @@ async def test_direct_post_and_live_update_follow_commit(
 
     async with asyncio.timeout(3):
         async with asyncio.TaskGroup() as tasks:
-            post = tasks.create_task(client.post(url, json=metric_body(1)))
+            post = tasks.create_task(post_metrics(client, url, json=metric_body(1)))
             try:
                 await entered.wait()
                 assert not post.done()
@@ -599,22 +626,25 @@ async def test_failed_core_flush_rolls_back_and_writer_recovers(
         )
 
     url = f"/api/v1/runs/{run_id}/metrics"
+    good_key = uuid4()
     async with asyncio.timeout(3):
         good, bad = await asyncio.gather(
-            client.post(url, json=metric_body(1)),
-            client.post(url, json=metric_body(2, name="reject")),
+            post_metrics(client, url, json=metric_body(1), key=good_key),
+            post_metrics(client, url, json=metric_body(2, name="reject")),
         )
-        assert good.status_code == bad.status_code == 503
+        assert good.status_code == bad.status_code == 500
         assert (await client.get(url)).json() == []
         assert live_rows == []
 
-        recovered = await client.post(url, json=metric_body(3))
+        recovered = await post_metrics(client, url, json=metric_body(1), key=good_key)
         assert recovered.status_code == 201
 
 
 @pytest.mark.anyio
 async def test_direct_metric_rejects_missing_run(client: AsyncClient):
-    response = await client.post(f"/api/v1/runs/{uuid4()}/metrics", json=metric_body(1))
+    response = await post_metrics(
+        client, f"/api/v1/runs/{uuid4()}/metrics", json=metric_body(1)
+    )
     assert response.status_code == 404
 
 
@@ -623,7 +653,8 @@ async def test_direct_metric_rejects_missing_run(client: AsyncClient):
 async def test_direct_metric_rejects_invalid_sample_counts(
     client: AsyncClient, count: int
 ):
-    response = await client.post(
+    response = await post_metrics(
+        client,
         f"/api/v1/runs/{uuid4()}/metrics",
         json={"step": 1, "metrics": [{"name": "loss", "value": 1}] * count},
     )
@@ -674,12 +705,286 @@ async def test_response_validation_failure_rolls_back_metrics(
     monkeypatch.setattr(sockets, "publish_metric", capture_publish)
     with monkeypatch.context() as context:
         context.setattr(MetricFloatResponse, "model_validate", fail_validation)
-        response = await client.post(url, json=metric_body(1))
+        response = await post_metrics(client, url, json=metric_body(1))
 
     assert response.status_code == 500
     assert (await client.get(url)).json() == []
     assert published == []
 
-    response = await client.post(url, json=metric_body(2))
+    response = await post_metrics(client, url, json=metric_body(2))
     assert response.status_code == 201
     assert len((await client.get(url)).json()) == 1
+
+
+async def send_sample(
+    client: AsyncClient,
+    run_id: UUID,
+    key: UUID,
+    direct: bool,
+    step: int = 1,
+    value: str | float = 0.5,
+):
+    body = metric_body(step, value=value)
+    if direct:
+        return await post_metrics(client, f"/api/v1/runs/{run_id}/metrics", body, key)
+    message = await make_message(
+        run_id, "metrics.batch", body, datetime(2026, 1, 1, tzinfo=UTC)
+    )
+    message["message_id"] = str(key)
+    return await client.post("/api/v1/telemetry", json=message)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_same_key_concurrent_retry_and_conflict(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    direct: bool,
+):
+    run_id = await create_run(test_session_factory)
+    worker = main.app.state.telemetry_worker
+    monkeypatch.setattr(worker, "batch_size", 2)
+    key = uuid4()
+    first, second = await asyncio.gather(
+        send_sample(client, run_id, key, direct),
+        send_sample(client, run_id, key, direct),
+    )
+    assert all(r.status_code in (200, 201) for r in (first, second))
+    assert sorted(r.json()["duplicate"] for r in (first, second)) == [False, True]
+    await worker.stop()
+    worker.start()
+    replay = await send_sample(client, run_id, key, direct)
+    assert replay.status_code == 200 and replay.json()["duplicate"]
+    conflict = await send_sample(client, run_id, key, direct, value=0.9)
+    assert conflict.status_code == 409
+    assert len((await client.get(f"/api/v1/runs/{run_id}/metrics")).json()) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("direct", [True, False])
+async def test_slow_commit_retry(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    direct: bool,
+):
+    run_id = await create_run(test_session_factory)
+    worker = main.app.state.telemetry_worker
+    key = uuid4()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_begin = test_session_factory.begin
+
+    @asynccontextmanager
+    async def delayed_commit():
+        async with original_begin() as session:
+            yield session
+            entered.set()
+            await release.wait()
+
+    monkeypatch.setattr(test_session_factory, "begin", delayed_commit)
+    monkeypatch.setattr(worker, "batch_size", 1)
+    monkeypatch.setattr(main, "COMMIT_TIMEOUT", 0.25)
+    request = asyncio.create_task(send_sample(client, run_id, key, direct))
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        assert (await request).status_code == 503
+        assert (await client.get(f"/api/v1/runs/{run_id}/metrics")).json() == []
+    finally:
+        release.set()
+    await asyncio.wait_for(worker.join(), 2)
+    monkeypatch.setattr(main, "COMMIT_TIMEOUT", 2.0)
+    replay = await send_sample(client, run_id, key, direct)
+    assert replay.status_code == 200 and replay.json()["duplicate"]
+    assert len((await client.get(f"/api/v1/runs/{run_id}/metrics")).json()) == 1
+
+
+@pytest.mark.anyio
+async def test_full_shared_queue_returns_503(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    run_id = await create_run(test_session_factory)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def block(_items: list[TelemetryItem]):
+        entered.set()
+        await release.wait()
+
+    worker = TelemetryWorker(batch_handler=block, max_queue_size=1, batch_size=1)
+    monkeypatch.setattr(main.app.state, "telemetry_worker", worker)
+    worker.start()
+    from board.telemetry.protocol import TelemetryMessage
+
+    message = TelemetryMessage.model_validate(
+        await make_message(run_id, "metrics.batch", metric_body(1), datetime.now(UTC))
+    )
+    try:
+        worker.submit(message)
+        await asyncio.wait_for(entered.wait(), 1)
+        worker.submit(message)
+        for direct in (True, False):
+            response = await send_sample(client, run_id, uuid4(), direct)
+            assert response.status_code == 503
+            assert response.headers["Retry-After"] == "1"
+    finally:
+        release.set()
+        await worker.stop()
+
+
+@pytest.mark.anyio
+async def test_concurrent_reader_does_not_break_ingestion(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
+):
+    run_id = await create_run(test_session_factory)
+    async with test_session_factory() as reader:
+        await reader.execute(text("BEGIN"))
+        assert (
+            await reader.execute(text("SELECT count(*) FROM metric"))
+        ).scalar_one() == 0
+        response = await send_sample(client, run_id, uuid4(), True)
+        assert response.status_code == 201
+        assert (
+            await reader.execute(text("SELECT count(*) FROM metric"))
+        ).scalar_one() == 0
+
+    assert len((await client.get(f"/api/v1/runs/{run_id}/metrics")).json()) == 1
+
+
+@pytest.mark.anyio
+async def test_websocket_receives_only_committed_metrics_and_status(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
+):
+    run_id = await create_run(test_session_factory)
+    frames: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+
+    class Socket:
+        async def accept(self):
+            pass
+
+        async def close(self, **_kwargs):
+            pass
+
+        async def send_json(self, message):
+            # This runs in the actual subscriber sender task.
+            if message["type"] == "metric_update":
+                async with test_session_factory() as session:
+                    assert (
+                        await session.get(MetricFloat, message["metric"]["id"])
+                        is not None
+                    )
+            else:
+                async with test_session_factory() as session:
+                    run = await session.get(Run, run_id)
+                    assert run is not None and run.status == message["run"]["status"]
+            frames.put_nowait(message)
+
+    manager = main.app.state.ws_connection_manager
+    socket = await manager.connect(run_id, cast(WebSocket, cast(object, Socket())))
+    assert socket is not None
+    key = uuid4()
+    url = f"/api/v1/runs/{run_id}/metrics"
+    body = {
+        "step": 1,
+        "metrics": [{"name": "loss", "value": 0.5}, {"name": "lr", "value": 0.01}],
+    }
+    assert (await post_metrics(client, url, body, key)).status_code == 201
+    assert (await post_metrics(client, url, body, key)).json()["duplicate"]
+    message = await make_message(
+        run_id, "run.status", {"status": "completed"}, datetime.now(UTC)
+    )
+    assert (await client.post("/api/v1/telemetry", json=message)).status_code == 200
+    assert (await client.post("/api/v1/telemetry", json=message)).json()["duplicate"]
+    assert (await asyncio.wait_for(frames.get(), 2))["type"] == "metric_update"
+    assert (await asyncio.wait_for(frames.get(), 2))["type"] == "metric_update"
+    assert (await asyncio.wait_for(frames.get(), 2))["type"] == "run_status_update"
+    await main.app.state.telemetry_worker.join()
+    await socket.queue.join()
+    assert frames.empty()
+
+
+@pytest.mark.anyio
+async def test_invalid_nan_body_and_value_string(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
+):
+    run_id = await create_run(test_session_factory)
+    url = f"/api/v1/runs/{run_id}/metrics"
+    response = await client.post(
+        url,
+        content='{"step": NaN, "metrics": [{"name":"loss","value":NaN}]}',
+        headers={"Content-Type": "application/json", "Idempotency-Key": str(uuid4())},
+    )
+    assert response.status_code == 422
+    message = await make_message(
+        run_id, "metrics.batch", metric_body(1), datetime.now(UTC)
+    )
+    message["sequence"] = float("nan")
+    response = await client.post(
+        "/api/v1/telemetry",
+        content=json.dumps(message),
+        headers={"Content-Type": "application/json"},
+    )
+    assert response.status_code == 422
+    assert (
+        await send_sample(client, run_id, uuid4(), True, value="0.42")
+    ).status_code == 422
+    assert (
+        await send_sample(client, run_id, uuid4(), False, value="invalid")
+    ).status_code == 422
+
+
+@pytest.mark.anyio
+async def test_receipt_is_atomic_with_failed_rows(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
+):
+    run_id = await create_run(test_session_factory)
+    key = uuid4()
+    url = f"/api/v1/runs/{run_id}/metrics"
+    async with test_session_factory.begin() as session:
+        await session.execute(
+            text(
+                "CREATE TRIGGER fail BEFORE INSERT ON metric BEGIN SELECT RAISE(ABORT, 'failure'); END"
+            )
+        )
+    response = await post_metrics(client, url, metric_body(1), key)
+    assert response.status_code == 500
+    async with test_session_factory.begin() as session:
+        assert (
+            await session.get(
+                IngestionReceipt,
+                {"run_id": run_id, "scope": "metrics", "request_id": key},
+            )
+            is None
+        )
+        await session.execute(text("DROP TRIGGER fail"))
+    response = await post_metrics(client, url, metric_body(1), key)
+    assert response.status_code == 201
+
+
+@pytest.mark.anyio
+async def test_nonfinite_values_are_json_safe_and_cursor_advances(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
+):
+    run_id = await create_run(test_session_factory)
+    for step, value in enumerate(("nan", "inf", "-inf")):
+        assert (
+            await send_sample(client, run_id, uuid4(), True, step, value)
+        ).status_code == 201
+    response = await client.get(f"/api/v1/runs/{run_id}/metrics?after_id=0")
+
+    def reject(token: str):
+        pytest.fail(f"Invalid JSON token {token}")
+
+    rows = json.loads(response.text, parse_constant=reject)
+    assert [(row["value"], row["nonfinite"]) for row in rows] == [
+        (None, 1),
+        (None, 2),
+        (None, 3),
+    ]
+    ids = [row["id"] for row in rows]
+    assert ids == sorted(set(ids))
+    page = await client.get(f"/api/v1/runs/{run_id}/metrics?after_id={ids[0]}")
+    assert [row["id"] for row in page.json()] == ids[1:]

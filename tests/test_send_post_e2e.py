@@ -1,8 +1,10 @@
 """Spawn application process and send requests"""
 
+import os
 import subprocess
+import sys
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import requests
@@ -52,8 +54,8 @@ def test_telemetry_server_accepts_message(message: TelemetryMessage):
 
     server = subprocess.Popen(
         [
-            "uv",
-            "run",
+            sys.executable,
+            "-m",
             "uvicorn",
             "board.main:app",
             "--host",
@@ -62,7 +64,8 @@ def test_telemetry_server_accepts_message(message: TelemetryMessage):
             str(port),
             "--app-dir",
             "src",
-        ]
+        ],
+        env={**os.environ, "DATABASE_URL": "sqlite+aiosqlite://"},
     )
 
     try:
@@ -82,12 +85,21 @@ def test_telemetry_server_accepts_message(message: TelemetryMessage):
         else:
             raise AssertionError("Server did not start")
 
-        # Send the actual telemetry
+        experiment = requests.post(
+            f"{url}/api/v1/experiments", json={"name": "test"}, timeout=2
+        )
+        experiment.raise_for_status()
+        run = requests.post(
+            f"{url}/api/v1/experiments/{experiment.json()['id']}/runs",
+            json={"name": "run", "model_name": "model"},
+            timeout=2,
+        )
+        run.raise_for_status()
+        message = message.model_copy(update={"run_id": UUID(run.json()["id"])})
         response = requests.post(
             f"{url}/api/v1/telemetry", json=message.model_dump(mode="json"), timeout=5
         )
-
-        assert response.status_code == 202
+        assert response.status_code == 200
 
     finally:
         server.terminate()

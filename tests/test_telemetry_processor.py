@@ -339,7 +339,8 @@ async def test_failed_flush_rolls_back_prior_rows_and_later_flush_commits(
     valid = make_message_metrics_batch(existing_run.id)
     invalid = valid.model_copy(
         update={
-            "payload": {"step": 11, "metrics": [{"name": "fail-write", "value": 1}]}
+            "message_id": uuid4(),
+            "payload": {"step": 11, "metrics": [{"name": "fail-write", "value": 1}]},
         }
     )
     await process_telemetry_messages([valid, invalid], test_session_factory)
@@ -365,10 +366,17 @@ async def test_status_event_is_a_commit_boundary_for_metrics(
                 assert run is not None
                 seen.append((metric["step"], run.status))
 
+        async def publish_run_status(
+            self, _run_id: UUID, run: dict[str, object]
+        ) -> None:
+            seen.append(("status", str(run["status"])))
+
     run_id = existing_run.id
     first = make_message_metrics_batch(run_id)
     running = make_message_run_status(run_id, datetime.now(UTC), "running")
-    last = first.model_copy(update={"payload": {**first.payload, "step": 11}})
+    last = first.model_copy(
+        update={"message_id": uuid4(), "payload": {**first.payload, "step": 11}}
+    )
     outcome: asyncio.Future[WriteResult] = asyncio.get_running_loop().create_future()
     direct = PendingMetrics(
         run_id,
@@ -390,6 +398,7 @@ async def test_status_event_is_a_commit_boundary_for_metrics(
         (10, "pending"),
         (10, "pending"),
         (10, "pending"),
+        ("status", "running"),
         (11, "running"),
         (11, "running"),
     ]
