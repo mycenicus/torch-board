@@ -133,6 +133,9 @@ async def wait_for_commit(awaitable: Awaitable[WriteResult]) -> bool:
             status.HTTP_409_CONFLICT, "idempotency key reused with a different request"
         )
 
+    if result == "run_closed":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Run is closed to new metrics")
+
     if result == "status_conflict":
         raise HTTPException(
             status.HTTP_409_CONFLICT,

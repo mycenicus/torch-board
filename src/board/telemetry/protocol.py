@@ -55,4 +55,7 @@ class TelemetryMessage(StrictModel):
     def timestamp_enforce_timezone(cls, value: datetime) -> datetime:
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("timestamp must be timezone-aware")
-        return value
+        try:
+            return value.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("timestamp is outside the supported UTC range") from exc

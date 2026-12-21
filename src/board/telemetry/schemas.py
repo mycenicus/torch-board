@@ -22,6 +22,8 @@ _NONFINITE_STRINGS = {
 
 
 def parse_nonfinite_strings(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("metric value must be a number")  # noqa: TRY004 - Pydantic converts ValueError to validation errors.
     if isinstance(value, str):
         parsed = _NONFINITE_STRINGS.get(value.strip().casefold())
         if parsed is None:
