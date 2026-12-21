@@ -29,7 +29,7 @@ local machine.
                                           ∨
                                      Local machine
                                        Backend
-                          FastAPI • Validation • Chart preparation
+                          FastAPI • Validation • Async worker
                           |                                      |
                           |                                      |
                           |                                      |
@@ -48,9 +48,8 @@ local machine.
 1.  A training process runs on a remote machine.
 2.  A telemetry collector extracts training information.
 3.  The remote machine sends telemetry to the local backend over HTTP.
-4.  The backend validates and processes incoming data.
-5.  The backend stores data in SQLite and publishes live updates over
-    WebSockets.
+4.  The backend validates incoming data and queues it for the shared asynchronous ingestion worker.
+5.  The worker batches adjacent metric requests, writes metrics and ingestion receipts in a transaction, and acknowledges HTTP requests and publishes live updates after commit.
 6.  The local frontend displays the dashboard and charts.
 
 ## Telemetry collection
@@ -72,15 +71,15 @@ telemetry was produced.
 
 ## Technology stack
 
-Backend: FastAPI, uvicorn   | HTTP API, validation, processing and chart-data preparation
+Backend: FastAPI, Uvicorn, Pydantic, async SQLAlchemy/aiosqlite | HTTP API, validation and batching
 
-Storage: SQLite             | Persist collected telemetry
+Storage: SQLite (WAL), Alembic | Durable experiments, runs, metrics and ingestion receipts
 
 Live updates: WebSockets    | Push new data to the dashboard
 
-Frontend: React             | Dashboard
+Frontend: React, TypeScript, Vite, TanStack Router and TanStack Query | Dashboard
 
-Charts: uPlot               | Render training statistics (claims to be the fastest)
+Charts: uPlot | Render training statistics
 
 ## Project scope
 
@@ -89,6 +88,14 @@ providing a model-training framework. The user remains responsible for
 defining and running the training workload; `torch-board` collects and
 presents its telemetry.
 
-The exact telemetry fields, API endpoints, persistence model, dashboard
-interactions and deployment approach will be defined as the
-corresponding parts of the system are implemented.
+## Current ingestion contract
+
+- Protocol 0.3 and a stable message UUID are required for the envelope endpoint.
+- The run-scoped metrics endpoint accepts a compact batch and an Idempotency-Key UUID.
+- Both await commit and deduplicate retries using per-run, per-endpoint receipts.
+- A shared worker waits up to 100 ms or collects 200 requests, and partitions metric transactions at 10,000 samples.
+- WebSocket updates follow commit. Reconnecting clients fetch missed rows by increasing metric ID over HTTP.
+- SQLite supports concurrent reads and the single writer through WAL mode. The in-process queue and WebSocket manager require a single backend process.
+
+See the [repository README](../README.md) for payload examples, HTTP status codes,
+fresh database initialization and benchmark commands.
