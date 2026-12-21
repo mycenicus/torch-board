@@ -1,8 +1,9 @@
 # Database migrations
 
-Start from a fresh database file. Earlier development revisions are retired,
-and their database files should be preserved separately if historical data is
-needed. Importing old data requires a separate migration of that data.
+Use a fresh database file when switching from an earlier development schema.
+The initial revision was updated before release, so a database already
+stamped with its revision can have an outdated schema. Preserve those
+database files separately if their historical data is needed.
 
 Run Alembic from the repository root with the same `DATABASE_URL` as the
 backend, for example:

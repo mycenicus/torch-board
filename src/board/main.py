@@ -75,7 +75,6 @@ async def lifespan(app: FastAPI):
         ),
         max_queue_size=QUEUE_MAX_SIZE,
         batch_size=200,
-        flush_interval=0.1,
     )
     app.state.telemetry_worker = worker
     worker.start()
@@ -119,7 +118,7 @@ async def wait_for_commit(awaitable: Awaitable[WriteResult]) -> bool:
     if result == "status_conflict":
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            "Requested run status conflicts with the current run state",
+            "Requested run status could not be confirmed",
         )
 
     if result == "validation_error":

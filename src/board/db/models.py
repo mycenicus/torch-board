@@ -104,4 +104,5 @@ class IngestionReceipt(TelemetryBase):
     run_id:       Mapped[UUID] = mapped_column(ForeignKey("run.id"), primary_key=True)
     scope:        Mapped[str]  = mapped_column(String(16), primary_key=True)
     payload_hash: Mapped[str]  = mapped_column(String(64))
+    confirmed_status: Mapped[str | None] = mapped_column(String(9))
     # fmt: on

@@ -17,7 +17,7 @@ from board.db.idempotency import (
     claim_receipts,
     make_receipt,
 )
-from board.db.models import Run
+from board.db.models import IngestionReceipt, Run
 from board.db.writer import MetricWrite, persist_metrics
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.protocol import TelemetryMessage
@@ -43,7 +43,7 @@ class UnknownRunError(Exception):
 
 
 class RunStatusConflictError(Exception):
-    """The run's current state prevents confirming the requested transition."""
+    """The requested transition cannot be confirmed."""
 
 
 def finish(item: TelemetryItem, outcome: WriteResult) -> None:
@@ -276,27 +276,41 @@ async def persist_status(
     payload: RunStatus,
 ) -> tuple[TelemetryReceiptOutcome, RunResponse | None]:
     async with session_factory.begin() as session:
-        (outcome,) = await claim_receipts(session, [envelope_receipt(message, payload)])
+        receipt = envelope_receipt(message, payload)
+        (outcome,) = await claim_receipts(session, [receipt])
         if outcome not in {"committed", "duplicate"}:
             return outcome, None
+
+        stored_receipt = await session.get(
+            IngestionReceipt, (receipt.request_id, receipt.run_id, receipt.scope)
+        )
+        if stored_receipt is None:
+            raise RuntimeError("Claimed status receipt is missing")
+
+        if outcome == "duplicate":
+            if stored_receipt.confirmed_status == payload.status:
+                return "duplicate", None
+            raise RunStatusConflictError(
+                f"Receipt {receipt.request_id} cannot confirm {payload.status}"
+            )
 
         run = await session.get(Run, message.run_id)
         if run is None:
             raise UnknownRunError(f"Run {message.run_id} does not exist")
 
-        if run.status == payload.status:
-            return outcome, None
+        changed = run.status != payload.status
+        if changed:
+            if run.status in ("completed", "failed"):
+                # Raising inside the transaction also rolls back the receipt claim.
+                raise RunStatusConflictError(
+                    f"Run {run.id} is {run.status}; cannot confirm {payload.status}"
+                )
+            _apply_status(run, message, payload)
 
-        if outcome == "duplicate" or run.status in ("completed", "failed"):
-            # Raising inside the transaction also rolls back a newly claimed receipt.
-            raise RunStatusConflictError(
-                f"Run {run.id} is {run.status}; cannot confirm {payload.status}"
-            )
-
-        _apply_status(run, message, payload)
-
+        # Confirm the applied or already-matching status in the same transaction.
+        stored_receipt.confirmed_status = payload.status
         await session.flush()
-        record = RunResponse.model_validate(run)
+        record = RunResponse.model_validate(run) if changed else None
 
     return "committed", record
 

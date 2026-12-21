@@ -165,7 +165,7 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
         *,
         batch_handler: BatchHandler | None = None,
         batch_size: int = 200,
-        flush_interval: float = 0.1,
+        flush_interval: float = 0.01,
     ) -> None:
         if (handler is None) == (batch_handler is None):
             raise ValueError("Provide one telemetry handler")

@@ -92,10 +92,9 @@ presents its telemetry.
 
 - Protocol 0.3 and a stable message UUID are required for the envelope endpoint.
 - The run-scoped metrics endpoint accepts a compact batch and an Idempotency-Key UUID.
-- Both await commit and deduplicate retries using per-run, per-endpoint receipts.
-- A shared worker waits up to 100 ms or collects 200 requests, and partitions metric transactions at 10,000 samples.
+- Both await commit and deduplicate retries using per-run, per-endpoint receipts. A status receipt records the status confirmed in the transaction, so an exact replay succeeds even after the run advances. Conflicting or unconfirmed status receipts return HTTP 409.
+- A shared worker waits up to 10 ms or collects 200 requests, and partitions metric transactions at 10,000 samples.
 - WebSocket updates follow commit. Reconnecting clients fetch missed rows by increasing metric ID over HTTP.
 - SQLite supports concurrent reads and the single writer through WAL mode. The in-process queue and WebSocket manager require a single backend process.
 
-See the [repository README](../README.md) for payload examples, HTTP status codes,
-fresh database initialization and benchmark commands.
+See the [database migration guide](../src/board/db/alembic/README.md) for initialization and schema upgrades.
