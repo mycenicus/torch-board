@@ -70,6 +70,7 @@ def upgrade() -> None:
         sa.Column("run_id", sa.Uuid(), sa.ForeignKey("run.id"), primary_key=True),
         sa.Column("scope", sa.String(16), primary_key=True),
         sa.Column("payload_hash", sa.String(64), nullable=False),
+        sa.Column("confirmed_status", sa.String(9), nullable=True),
     )
     op.create_index(
         "ix_ingestion_run_id_scope_request_id",

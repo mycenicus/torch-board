@@ -45,7 +45,7 @@ commits = 0
 
 def worker(**kwargs):
     kwargs["batch_size"] = 1 if window_ms == 0 else 200
-    kwargs["flush_interval"] = window_ms / 1000 if window_ms else 0.1
+    kwargs["flush_interval"] = window_ms / 1000 if window_ms else 0.01
     return original_worker(**kwargs)
 
 @event.listens_for(engine.sync_engine, "commit")
@@ -258,7 +258,7 @@ async def main() -> None:
         "--window-ms",
         nargs="+",
         type=int,
-        default=[100],
+        default=[10],
         help="Collection windows in milliseconds; 0 disables request batching",
     )
     parser.add_argument("--seconds", type=float, default=3)
