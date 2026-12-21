@@ -5,6 +5,7 @@
 # ]
 # ///
 import argparse
+import http.client
 import json
 import time
 import urllib.error
@@ -12,13 +13,17 @@ import urllib.request
 from datetime import UTC, datetime
 from uuid import uuid4
 
-import numpy as np
-
 API = "http://127.0.0.1:8000"
 FRONTEND = "http://127.0.0.1:5173"
 
 
-def post_json(path: str, body: dict[str, object]) -> dict[str, object]:
+class UnconfirmedTelemetryError(RuntimeError):
+    """Telemetry may have committed without a usable acknowledgement."""
+
+
+def post_json(
+    path: str, body: dict[str, object], *, retry_safe: bool = False
+) -> dict[str, object]:
     request = urllib.request.Request(
         f"{API}{path}",
         data=json.dumps(body).encode(),
@@ -26,37 +31,81 @@ def post_json(path: str, body: dict[str, object]) -> dict[str, object]:
         method="POST",
     )
 
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        detail = error.read().decode(errors="replace")
-        raise RuntimeError(f"{path} returned HTTP {error.code}: {detail}") from error
+    attempts = 4 if retry_safe else 1
+    for attempt in range(attempts):
+        delay = min(0.25 * 2**attempt, 5.0)
+        try:
+            # Leave room for the server's five-second commit timeout.
+            with urllib.request.urlopen(request, timeout=10) as response:
+                result = json.loads(response.read())
+                if not isinstance(result, dict):
+                    raise UnconfirmedTelemetryError("Expected a JSON object")
+                if retry_safe and (
+                    result.get("status") != "committed"
+                    or result.get("message_id") != body.get("message_id")
+                ):
+                    raise UnconfirmedTelemetryError(
+                        "Unexpected telemetry acknowledgement"
+                    )
+                return result
+        except urllib.error.HTTPError as error:
+            with error:
+                retryable = error.code in (429, 500, 502, 503, 504)
+                if not retry_safe or not retryable:
+                    detail = error.read().decode(errors="replace")
+                    raise RuntimeError(
+                        f"{path} returned HTTP {error.code}: {detail}"
+                    ) from error
+                retry_after = error.headers.get("Retry-After", "")
+                if retry_after.isdecimal():
+                    delay = min(max(delay, int(retry_after)), 5.0)
+                if attempt == attempts - 1:
+                    raise UnconfirmedTelemetryError(
+                        f"{path} remained unavailable (HTTP {error.code})"
+                    ) from error
+        except (
+            OSError,
+            http.client.HTTPException,
+            json.JSONDecodeError,
+            UnconfirmedTelemetryError,
+        ) as error:
+            if not retry_safe:
+                raise
+            if attempt == attempts - 1:
+                raise UnconfirmedTelemetryError(
+                    f"{path} acknowledgement was lost"
+                ) from error
+        time.sleep(delay)
+
+    raise RuntimeError("Retry attempts exhausted")
 
 
 def send_event(
     run_id: str, sequence: int, event_type: str, payload: dict[str, object]
 ) -> None:
-    response = post_json(
-        "/api/v1/telemetry",
-        {
-            "protocol_version": "0.3",
-            "message_id": str(uuid4()),
-            "timestamp": datetime.now(UTC).isoformat(),
-            "run_id": run_id,
-            "source": {
-                "machine_id": "torch-board-demo",
-                "hostname": "local",
-                "software_version": "demo",
-            },
-            "sequence": sequence,
-            "event_type": event_type,
-            "payload": payload,
-            "extensions": {},
+    message_id = str(uuid4())
+    envelope: dict[str, object] = {
+        "protocol_version": "0.3",
+        "message_id": message_id,
+        "timestamp": datetime.now(UTC).isoformat(),
+        "run_id": run_id,
+        "source": {
+            "machine_id": "torch-board-demo",
+            "hostname": "local",
+            "software_version": "demo",
         },
-    )
-    if response.get("status") != "committed":
-        raise RuntimeError("Server did not confirm the telemetry commit")
+        "sequence": sequence,
+        "event_type": event_type,
+        "payload": payload,
+        "extensions": {},
+    }
+    try:
+        post_json("/api/v1/telemetry", envelope, retry_safe=True)
+    except (UnconfirmedTelemetryError, KeyboardInterrupt) as error:
+        # An interrupted or exhausted request must not be followed by completion.
+        raise UnconfirmedTelemetryError(
+            f"Could not confirm telemetry event {message_id}"
+        ) from error
 
 
 def mark_run_failed(run_id: str, sequence: int) -> bool:
@@ -70,6 +119,8 @@ def mark_run_failed(run_id: str, sequence: int) -> bool:
 
 
 def main() -> None:
+    import numpy as np
+
     parser = argparse.ArgumentParser(description="Stream noisy demo training loss.")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--interval", type=float, default=0.3)
@@ -91,14 +142,13 @@ def main() -> None:
     )
     run_id = str(run["id"])
 
-    send_event(run_id, 0, "run.status", {"status": "running"})
-
     print(f"Open this run: {FRONTEND}/runs/{run_id}")
     print("Streaming loss values. Press Ctrl+C to stop.")
 
     rng = np.random.default_rng(args.seed)
 
     try:
+        send_event(run_id, 0, "run.status", {"status": "running"})
         for step in range(args.steps):
             trend = 2.0 * np.exp(-step / 28) + 0.12
             noise = rng.normal(loc=0.0, scale=0.025)
@@ -117,6 +167,9 @@ def main() -> None:
             time.sleep(args.interval)
 
         send_event(run_id, args.steps + 1, "run.status", {"status": "completed"})
+    except UnconfirmedTelemetryError as error:
+        print(f"Demo stopped with unconfirmed telemetry: {error}")
+        raise
     except KeyboardInterrupt:
         if mark_run_failed(run_id, args.steps + 1):
             print("\nDemo stopped; run marked failed.")

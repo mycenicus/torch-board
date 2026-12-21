@@ -93,6 +93,7 @@ presents its telemetry.
 - Protocol 0.3 and a stable message UUID are required for the envelope endpoint.
 - The run-scoped metrics endpoint accepts a compact batch and an Idempotency-Key UUID.
 - Both await commit and deduplicate retries using per-run, per-endpoint receipts. A status receipt records the status confirmed in the transaction, so an exact replay succeeds even after the run advances. Conflicting or unconfirmed status receipts return HTTP 409.
+- Producers must await acknowledgements for all pending metric writes before sending a terminal status. Fresh metrics for completed or failed runs return HTTP 409; identical committed retries still succeed. The demo retries uncertain telemetry with the original envelope and stops without reporting completion if confirmation cannot be obtained.
 - A shared worker waits up to 10 ms or collects 200 requests, and partitions metric transactions at 10,000 samples.
 - WebSocket updates follow commit. Reconnecting clients fetch missed rows by increasing metric ID over HTTP.
 - Startup validates mapped tables and columns before starting the worker. The health endpoint returns HTTP 503 when the worker or database schema is unavailable.

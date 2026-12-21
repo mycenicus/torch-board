@@ -50,7 +50,9 @@ async def persist_metrics(
 ) -> tuple[list[TelemetryReceiptOutcome], list[MetricFloatResponse]]:
     """Insert validated sample batches in one transaction and return committed rows."""
     async with session_factory.begin() as session:
-        outcomes = await claim_receipts(session, [batch.receipt for batch in batches])
+        outcomes = await claim_receipts(
+            session, [batch.receipt for batch in batches], require_open_run=True
+        )
 
         rows: list[dict[str, object]] = []
 

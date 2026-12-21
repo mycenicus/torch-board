@@ -140,6 +140,8 @@ async def process_telemetry_message(
         raise UnknownRunError(f"Run {message.run_id} does not exist")
     if outcome == "conflict":
         raise ValueError("Message ID reused with a different payload")
+    if outcome == "run_closed":
+        raise RunStatusConflictError("Run is closed to new metrics")
 
 
 async def process_telemetry_messages(

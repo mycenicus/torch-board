@@ -22,6 +22,7 @@ WriteResult = Literal[
     "duplicate",
     "conflict",
     "status_conflict",
+    "run_closed",
     "missing_run",
     "unavailable",
     "internal_error",

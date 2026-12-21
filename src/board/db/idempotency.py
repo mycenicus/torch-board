@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import Table, select, tuple_
+from sqlalchemy import Table, delete, select, tuple_
 from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -15,7 +15,9 @@ RECEIPTS = cast(Table, IngestionReceipt.__table__)
 RUNS = cast(Table, Run.__table__)
 
 
-TelemetryReceiptOutcome = Literal["committed", "duplicate", "conflict", "missing_run"]
+TelemetryReceiptOutcome = Literal[
+    "committed", "duplicate", "conflict", "missing_run", "run_closed"
+]
 TelemetryReceiptKey = tuple[UUID, str, UUID]
 
 
@@ -41,7 +43,10 @@ def make_receipt(
 
 
 async def claim_receipts(
-    session: AsyncSession, receipts: Sequence[TelemetryReceipt]
+    session: AsyncSession,
+    receipts: Sequence[TelemetryReceipt],
+    *,
+    require_open_run: bool = False,
 ) -> list[TelemetryReceiptOutcome]:
     existing_runs = set(
         await session.scalars(
@@ -80,9 +85,28 @@ async def claim_receipts(
 
     claimed: set[TelemetryReceiptKey] = {(row[0], row[1], row[2]) for row in result}
 
+    rejected: set[TelemetryReceiptKey] = set()
+    if require_open_run and claimed:
+        # The insert holds SQLite's write lock. Inspect status after acquiring
+        # that lock so a concurrent terminal transition cannot race this check.
+        closed_runs = set(
+            await session.scalars(
+                select(RUNS.c.id).where(
+                    RUNS.c.id.in_({key[0] for key in claimed}),
+                    RUNS.c.status.in_(("completed", "failed")),
+                )
+            )
+        )
+        rejected = {key for key in claimed if key[0] in closed_runs}
+        if rejected:
+            await session.execute(
+                delete(RECEIPTS).where(tuple_(*columns).in_(list(rejected)))
+            )
+            claimed.difference_update(rejected)
+
     hashes = {key: first[key].payload_hash for key in claimed}
 
-    prior = first.keys() - claimed
+    prior = first.keys() - claimed - rejected
 
     if prior:
         existing = await session.execute(
@@ -98,6 +122,8 @@ async def claim_receipts(
     for item in receipts:
         if item.run_id not in existing_runs:
             outcomes.append("missing_run")
+        elif item.key in rejected:
+            outcomes.append("run_closed")
         elif hashes[item.key] != item.payload_hash:
             outcomes.append("conflict")
         elif item.key in claimed:
