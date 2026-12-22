@@ -1,3 +1,13 @@
+"""
+We use SQLite with aiosqlite driver.
+
+SQLite is configured with WAL mode, though with sync=FULL for more data safety guarantees
+(meaning data is written after every transaction and not around checkpoints)
+
+A lot of code supports configuration for in-memory DB, for both tests and scripts
+or whatever other usecase you might think of
+"""
+
 import os
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime

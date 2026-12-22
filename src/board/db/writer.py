@@ -48,7 +48,11 @@ async def persist_metrics(
     session_factory: async_sessionmaker[AsyncSession],
     batches: Sequence[MetricWrite],
 ) -> tuple[list[TelemetryReceiptOutcome], list[MetricFloatResponse]]:
-    """Insert validated sample batches in one transaction and return committed rows."""
+    """
+    Insert validated sample batches in one transaction and return committed rows.
+    Batches are persisted only if they weren't committed before (idempotency),
+    by checking it's idempotency receipt.
+    """
     async with session_factory.begin() as session:
         outcomes = await claim_receipts(
             session, [batch.receipt for batch in batches], require_open_run=True

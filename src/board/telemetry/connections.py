@@ -1,3 +1,13 @@
+"""
+WebSockets manager. Data is received only after it's been committed to a DB.
+Manager is implemented as a bounded queue (maxsize=256), each metric upon commit
+is immediately sent to a frontend by draining a queue.
+
+Each WebSocket connection is a separate client with a unique queue. Each client
+is assigned to a unique run_id (for a run there's only 1 client). Shutting client
+down is another task so that client has a chance to drain it's queue before closing.
+"""
+
 import asyncio
 import logging
 from collections import defaultdict

@@ -7,7 +7,7 @@ from pydantic import AfterValidator, BeforeValidator, Field
 
 from board.telemetry.protocol import StrictModel
 
-MAX_METRICS_PER_BATCH = 256
+MAX_METRICS_PER_BATCH = 256  # Bounded by WebSockets
 MAX_METRIC_STEP = 2**63 - 1
 
 _NONFINITE_STRINGS = {

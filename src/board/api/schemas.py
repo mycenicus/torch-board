@@ -73,11 +73,19 @@ class MetricFloatRequest(StrictModel):
 
 
 class RunMetricsRequest(StrictModel):
+    """
+    Payload for POST /api/v1/runs/{run_id}/metrics
+    """
+
     step: int = Field(ge=0, le=MAX_METRIC_STEP)
     metrics: list[MetricFloatRequest] = Field(min_length=1, max_length=256)
 
 
 class RunMetricsCommited(StrictModel):
+    """
+    Response for POST /api/v1/runs/{run_id}/metrics
+    """
+
     status: Literal["committed"] = "committed"
     inserted: int
     duplicate: bool = False
