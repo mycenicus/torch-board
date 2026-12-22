@@ -21,7 +21,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import WebSocket, WebSocketDisconnect
 from httpx2 import ASGITransport, AsyncClient
-from sqlalchemy import Connection, event, text
+from sqlalchemy import Connection, event, func, select, text, update
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -38,7 +38,12 @@ from board.telemetry import processor
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.protocol import TelemetryMessage
 from board.telemetry.schemas import RunStatus
-from board.telemetry.worker import TelemetryItem, TelemetryWorker
+from board.telemetry.worker import (
+    PendingMetrics,
+    TelemetryItem,
+    TelemetryWorker,
+    WriteResult,
+)
 
 
 @pytest.fixture
@@ -552,6 +557,116 @@ async def test_direct_requests_share_one_core_commit(
     assert [
         (row["step"], row["value"], row["nonfinite"]) for row in response.json()
     ] == [(1, None, 1)] * count + [(2, 0.5, 0)] * count
+
+
+@pytest.mark.anyio
+async def test_maximum_ingestion_flush_stays_within_sqlite_variable_limit(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    # Use the actual production worker and request schema limits so changes
+    # to either batching configuration are exercised by this test.
+    worker: TelemetryWorker = main.app.state.telemetry_worker
+    batch_handler = worker.batch_handler
+    assert batch_handler is not None
+    max_sql_variables = 32_766
+    max_rows = processor.MAX_METRICS_PER_FLUSH
+    max_samples = RunMetricsRequest.model_json_schema()["properties"]["metrics"][
+        "maxItems"
+    ]
+    request_count = min(worker.batch_size, max_rows)
+    metric_count = min(max_rows, request_count * max_samples)
+    rows_per_request, remainder = divmod(metric_count, request_count)
+
+    async with test_session_factory.begin() as session:
+        experiment = Experiment(name="Maximum flush")
+        runs = [
+            Run(experiment=experiment, name=f"Run {i}", model_name="test")
+            for i in range(request_count)
+        ]
+        session.add_all(runs)
+        await session.flush()
+        run_ids = [run.id for run in runs]
+
+    payloads = [
+        RunMetricsRequest.model_validate(
+            {
+                "step": 0,
+                "metrics": [{"name": "loss", "value": 0.5}]
+                * (rows_per_request + (i < remainder)),
+            }
+        )
+        for i in range(request_count)
+    ]
+    keys = [uuid4() for _ in run_ids]
+    engine = test_session_factory.kw["bind"]
+    assert isinstance(engine, AsyncEngine)
+    parameter_counts: list[int] = []
+
+    def check_parameters(
+        _connection: Connection,
+        _cursor: object,
+        statement: str,
+        parameters: Any,
+        _context: object,
+        _executemany: bool,
+    ) -> None:
+        # insertmanyvalues supplies a flat tuple even when executemany is
+        # true. Traditional executemany supplies one parameter set per row.
+        if (
+            isinstance(parameters, (list, tuple))
+            and parameters
+            and isinstance(parameters[0], (list, tuple, dict))
+        ):
+            count = max(len(row) for row in parameters)
+        else:
+            count = len(parameters)
+        parameter_counts.append(count)
+        assert count <= max_sql_variables, (
+            f"SQLite statement uses {count} bound variables: {statement[:100]}"
+        )
+
+    async def flush(request_ids: list[UUID], expected: WriteResult) -> None:
+        items: list[TelemetryItem] = [
+            PendingMetrics(
+                run_id,
+                payload,
+                datetime.now(UTC),
+                asyncio.get_running_loop().create_future(),
+                key,
+            )
+            for run_id, payload, key in zip(run_ids, payloads, request_ids, strict=True)
+        ]
+        # Exercise the production handler with a full collected batch, even
+        # if the configured batch size later exceeds queue capacity.
+        await batch_handler(items)
+        assert all(
+            isinstance(item, PendingMetrics) and item.result.result() == expected
+            for item in items
+        )
+
+    event.listen(engine.sync_engine, "before_cursor_execute", check_parameters)
+    try:
+        # Cover the metric and receipt inserts, the composite-key duplicate
+        # lookup, and deletion of newly claimed receipts for terminal runs.
+        await flush(keys, "committed")
+        await flush(keys, "duplicate")
+        async with test_session_factory.begin() as session:
+            await session.execute(update(Run).values(status="completed"))
+        await flush([uuid4() for _ in run_ids], "run_closed")
+
+        async with test_session_factory() as session:
+            assert (
+                await session.scalar(select(func.count()).select_from(MetricFloat))
+                == metric_count
+            )
+            assert (
+                await session.scalar(select(func.count()).select_from(IngestionReceipt))
+                == request_count
+            )
+        assert parameter_counts
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", check_parameters)
 
 
 @pytest.mark.anyio
