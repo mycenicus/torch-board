@@ -1,3 +1,13 @@
+"""
+Implement POST idempotency using idempotency receipts, which are tied to a run
+with unique payload hash.
+
+1. Filter valid `run_id`s (`missing_run`)
+2. `INSERT ... ON CONFLICT DO NOTHING RETURNING` captures new keys and acquires SQLite's write lock.
+3. Fetch stored `payload_hash` for conflicting keys to detect payload mismatches (`conflict`).
+4. Map outcomes in input order: `missing_run` | `run_closed` | `conflict` | `committed` (first claim) | `duplicate`.
+"""
+
 import hashlib
 import json
 from collections.abc import Sequence
@@ -48,6 +58,10 @@ async def claim_receipts(
     *,
     require_open_run: bool = False,
 ) -> list[TelemetryReceiptOutcome]:
+    """
+    Atomically claim unique batch receipts in SQLite without committing (caller commits payloads + receipts together).
+
+    """
     existing_runs = set(
         await session.scalars(
             select(RUNS.c.id).where(RUNS.c.id.in_({item.run_id for item in receipts}))

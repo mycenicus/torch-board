@@ -1,3 +1,16 @@
+"""
+Async worker with a bounded queue that receives and handles messages.
+Message handler is defined in processor.py.
+Defines a base async worker, with a correct start, stop and submit.
+
+Every worker that inherits from this base must implement a task (_run method)
+that drains the queue by passing messages to the handler.
+
+In our implementation, we implement a batch handler that flushes metrics to a db
+in batches of 200 or after a 10ms timeout (see reasoning behind the benchmarks).
+It relies on SQLAlchemy bulk insert
+"""
+
 from __future__ import annotations
 
 import asyncio

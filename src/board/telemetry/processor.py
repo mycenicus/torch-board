@@ -1,3 +1,20 @@
+"""
+Processor for POST requests, defines a function passed to a bounded queue async
+as a handler for requests and it's surrounding logic.
+Serves both POST /api/v1/telemetry and POST /api/v1/runs/{run_id}/metrics.
+This is done so because SQLite supports only one writer a time, so it doesn't
+make sense to write another worker. We let a single worker handle both endpoints.
+Messages can have different meaning based on event_type, complicating a logic.
+The flow upon receiving a message is following:
+
+1. Validate it. Parse it's event_type (change of run status or simply metrics)
+2. Create an idempotency receipt, based on event type
+3. 1. If it's a metric, add it to pending (batch writer writes only after 10ms timeout)
+   2. If it's a run status, flush immediately
+4. After both flushes, return transaction's status (for both receipt and payload)
+5. Publish to websockets after the acknowledgement
+"""
+
 import logging
 import sqlite3
 from collections.abc import Sequence
