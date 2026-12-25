@@ -3,9 +3,12 @@ data/
 python-publish-package.yml
 msg.json
 AGENTS.md
+docs/DASHBOARD_IMPLEMENTATION_PLAN.md
 docs/FRONTEND_MILESTONE_PLAN.md
-docs/PROJECT_CONTEXT.md
 docs/FUTURE_TENSOR_TELEMETRY_ARCHITECTURE.md
 docs/PERFOMANCE.md
+docs/PERFORMANCE_BENCHMARK_PLAN.md
+docs/PROJECT_CONTEXT.md
 CHANGELOG.md
 cliff.toml
+docs/benchmark-results/*.json
