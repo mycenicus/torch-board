@@ -2,15 +2,15 @@
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import socket
-import sqlite3
 import subprocess
 import sys
 from collections import Counter
 from collections.abc import Generator
-from contextlib import AsyncExitStack, closing, contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,6 +20,11 @@ from typing import Literal
 from uuid import uuid4
 
 import httpx
+from sqlalchemy import func, select
+from storage import open_database  # pyright: ignore[reportImplicitRelativeImport]
+from storage_benchmark import Workload, sqlite_version  # pyright: ignore[reportImplicitRelativeImport]
+
+from board.db.models import IngestionReceipt, MetricFloat
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 Endpoint = Literal["telemetry", "metrics"]
@@ -137,8 +142,13 @@ class Measurement:
 
 
 async def measure(
-    url: str, endpoint: Endpoint, concurrency: int, seconds: float, samples: int
+    url: str,
+    endpoint: Endpoint,
+    concurrency: int,
+    seconds: float,
+    metric_names: list[str],
 ) -> Measurement:
+    samples = len(metric_names)
     async with AsyncExitStack() as stack:
         clients = [
             await stack.enter_async_context(
@@ -188,9 +198,7 @@ async def measure(
                 request_id = str(uuid4())
                 payload: dict[str, object] = {
                     "step": sequence,
-                    "metrics": [
-                        {"name": f"metric_{i}", "value": 1.0} for i in range(samples)
-                    ],
+                    "metrics": [{"name": name, "value": 1.0} for name in metric_names],
                 }
                 headers = {}
                 body: dict[str, object] = payload
@@ -237,16 +245,25 @@ async def measure(
         return Measurement(perf_counter() - start, latencies, errors)
 
 
-def verify(database: Path, result: Measurement, samples: int) -> tuple[int, int]:
-    with closing(sqlite3.connect(database)) as conn:
-        metrics = conn.execute("SELECT count(*) FROM metric").fetchone()[0]
-        receipts = conn.execute("SELECT count(*) FROM ingestion_receipt").fetchone()[0]
+async def verify(
+    database: Path, result: Measurement, samples: int
+) -> tuple[int, int, str]:
+    async with open_database(database) as (_, factory):
+        async with factory() as session:
+            metrics = await session.scalar(
+                select(func.count()).select_from(MetricFloat)
+            )
+            receipts = await session.scalar(
+                select(func.count()).select_from(IngestionReceipt)
+            )
+        version = await sqlite_version(factory)
+    assert metrics is not None and receipts is not None
     successful = len(result.latencies)
     if metrics != receipts * samples or receipts < successful:
         raise RuntimeError("Database counts do not match committed acknowledgements")
     if not result.errors and receipts != successful:
         raise RuntimeError("Unexpected extra persisted requests")
-    return metrics, receipts
+    return metrics, receipts, version
 
 
 async def main() -> None:
@@ -262,36 +279,60 @@ async def main() -> None:
         help="Collection windows in milliseconds; 0 disables request batching",
     )
     parser.add_argument("--seconds", type=float, default=3)
-    parser.add_argument("--samples", type=int, default=1)
+    shape = parser.add_mutually_exclusive_group()
+    shape.add_argument("--samples", type=int, default=1)
+    shape.add_argument(
+        "--attention-layers",
+        type=int,
+        help="Six module-path metrics per attention layer",
+    )
+    parser.add_argument("--workdir", type=Path, default=Path("data"))
+    parser.add_argument("--output", type=Path, help="Optional machine-readable summary")
     args = parser.parse_args()
+    if args.attention_layers is not None:
+        if not 1 <= args.attention_layers <= 42:
+            parser.error("Use 1–42 layers so the request stays within 256 samples")
+        metric_names = Workload(
+            steps=1, layers=args.attention_layers, batch_steps=1
+        ).names
+    else:
+        if not 1 <= args.samples <= 256:
+            parser.error("Use 1–256 samples per request")
+        metric_names = [f"metric_{i}" for i in range(args.samples)]
+    samples = len(metric_names)
     if (
         not math.isfinite(args.seconds)
         or args.seconds <= 0
         or any(value <= 0 for value in args.concurrency)
         or any(value < 0 for value in args.window_ms)
-        or not 1 <= args.samples <= 256
+        or not 1 <= samples <= 256
     ):
         parser.error(
             "Use positive duration/concurrency, nonnegative windows and 1–256 samples per request"
         )
 
     print(
-        f"SQLite {sqlite3.sqlite_version}; {args.seconds}s per case; {args.samples} samples/request",
+        f"{args.seconds}s per case; {samples} samples/request",
         flush=True,
     )
     print(
         "window ms route       clients     OK  errors   req/s  metrics/s    p50 ms    p95 ms    p99 ms  elapsed s  commits  stored metrics/receipts",
         flush=True,
     )
+    args.workdir.mkdir(parents=True, exist_ok=True)
+    measurements = []
+    version = ""
     for window_ms in args.window_ms:
         for concurrency in args.concurrency:
             for endpoint in ("telemetry", "metrics"):
-                with TemporaryDirectory(prefix="torch-board-http-benchmark-") as temp:
+                with TemporaryDirectory(
+                    prefix="torch-board-http-benchmark-", dir=args.workdir.resolve()
+                ) as temp:
                     with server(Path(temp), window_ms) as (url, database):
                         result = await measure(
-                            url, endpoint, concurrency, args.seconds, args.samples
+                            url, endpoint, concurrency, args.seconds, metric_names
                         )
-                    metrics, receipts = verify(database, result, args.samples)
+                    metrics, receipts, version = await verify(database, result, samples)
                     # The experiment and run creation each commit once; measurements
                     # contain only metric requests, with one transaction per flush.
                     commits = int((Path(temp) / "commits.txt").read_text()) - 2
@@ -303,13 +344,44 @@ async def main() -> None:
                     rate = count / result.elapsed
                     print(
                         f"{window_ms:9} {endpoint:11} {concurrency:7} {count:6} {sum(result.errors.values()):7} "
-                        f"{rate:7.1f} {rate * args.samples:10.1f} "
+                        f"{rate:7.1f} {rate * samples:10.1f} "
                         f"{result.percentile(0.50):9.1f} {result.percentile(0.95):9.1f} "
                         f"{result.percentile(0.99):9.1f} {result.elapsed:10.2f} {commits:8}  {metrics}/{receipts}",
                         flush=True,
                     )
                     if result.errors:
                         print(f"  Errors: {dict(result.errors)}", flush=True)
+                    measurements.append(
+                        {
+                            "window_ms": window_ms,
+                            "endpoint": endpoint,
+                            "concurrency": concurrency,
+                            "successful_requests": count,
+                            "errors": dict(result.errors),
+                            "elapsed_seconds": result.elapsed,
+                            "requests_per_second": rate,
+                            "metrics_per_second": rate * samples,
+                            "p50_ms": result.percentile(0.50),
+                            "p95_ms": result.percentile(0.95),
+                            "p99_ms": result.percentile(0.99),
+                            "commits": commits,
+                            "persisted_metrics": metrics,
+                            "persisted_receipts": receipts,
+                        }
+                    )
+    if args.output:
+        args.output.write_text(
+            json.dumps(
+                {
+                    "sqlite": version,
+                    "seconds": args.seconds,
+                    "metric_names": metric_names,
+                    "results": measurements,
+                },
+                indent=2,
+            )
+            + "\n"
+        )
 
 
 if __name__ == "__main__":
