@@ -78,7 +78,7 @@ class Workload:
             raise ValueError("Use 1–128 runs and 1–200 steps per transaction")
         if self.series_count + int(self.mixed) > MAX_METRICS_PER_BATCH:
             raise ValueError(
-                "A logged step must fit within the 256-sample request limit"
+                f"A logged step must fit within the {MAX_METRICS_PER_BATCH}-sample request limit"
             )
         if (
             self.batch_steps * (self.series_count + int(self.mixed))

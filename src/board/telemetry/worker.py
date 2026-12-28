@@ -17,6 +17,7 @@ import asyncio
 import logging
 import math
 from abc import ABC, abstractmethod
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -69,6 +70,32 @@ class PendingTelemetry:
 
 TelemetryItem = TelemetryMessage | PendingMetrics | PendingTelemetry
 BatchHandler = Callable[[list[TelemetryItem]], Awaitable[None]]
+
+
+def requests_flush(item: TelemetryItem) -> bool:
+    if isinstance(item, PendingTelemetry):
+        return item.message.flush_requested
+    if isinstance(item, TelemetryMessage):
+        return item.flush_requested
+    return False
+
+
+def metric_count(item: TelemetryItem) -> int:
+    if isinstance(item, PendingMetrics):
+        return len(item.payload.metrics)
+
+    if isinstance(item, PendingTelemetry):
+        if isinstance(item.payload, MetricBatch):
+            return len(item.payload.metrics)
+        message = item.message
+    else:
+        message = item
+
+    if message.event_type != "metrics.batch":
+        return 0
+
+    metrics = message.payload.get("metrics")
+    return len(metrics) if isinstance(metrics, list) else 0
 
 
 class BaseAsyncWorker[ItemT](ABC):
@@ -135,8 +162,8 @@ class BaseAsyncWorker[ItemT](ABC):
         """Wait until the queued work has finished."""
         await self._queue.join()
 
-    def _discard(self, item: ItemT) -> None:
-        """Handle an item left unprocessed during shutdown."""
+    def _finish_item(self, item: ItemT) -> None:
+        """Release work after processing or during shutdown."""
 
     async def stop(self, timeout: float = 10.0) -> None:
         """Drain pending messages, then stop the worker"""
@@ -162,7 +189,7 @@ class BaseAsyncWorker[ItemT](ABC):
                 pass
             finally:
                 while not self._queue.empty():
-                    self._discard(self._queue.get_nowait())
+                    self._finish_item(self._queue.get_nowait())
                     self._queue.task_done()
                 self._task = None
 
@@ -180,6 +207,7 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
         batch_handler: BatchHandler | None = None,
         batch_size: int = 200,
         flush_interval: float = 0.01,
+        max_pending_points: int = 100_000,
     ) -> None:
         if (handler is None) == (batch_handler is None):
             raise ValueError("Provide one telemetry handler")
@@ -187,12 +215,35 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
             raise ValueError("Batch size must be positive")
         if not math.isfinite(flush_interval) or flush_interval <= 0:
             raise ValueError("Flush interval must be finite and positive")
+        if max_pending_points < 1:
+            raise ValueError("max_pending_points must be positive")
 
         super().__init__(name="telemetry-worker", max_queue_size=max_queue_size)
         self.handler: MessageHandler | None = handler
         self.batch_handler: BatchHandler | None = batch_handler
         self.batch_size: int = batch_size if batch_handler is not None else 1
         self.flush_interval: float = flush_interval
+        self.max_pending_points: int = max_pending_points
+        self._pending_points: int = 0
+        # This single consumer finishes in FIFO order, including on shutdown.
+        # Snapshot the charge because frozen payloads still contain mutable lists.
+        self._charges: deque[int] = deque()
+
+    @property
+    def pending_points(self) -> int:
+        return self._pending_points
+
+    @override
+    def submit_many(self, items: list[TelemetryItem]) -> None:
+        """Add a list of messages without waiting for queue capacity"""
+        charges = [metric_count(item) for item in items]
+        cost = sum(charges)
+        if self._pending_points + cost > self.max_pending_points:
+            raise asyncio.QueueFull("Telemetry observation budget exhausted")
+
+        super().submit_many(items)
+        self._charges.extend(charges)
+        self._pending_points += cost
 
     def submit(self, message: TelemetryMessage) -> None:
         """Enqueue an internal message for processing."""
@@ -241,7 +292,8 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
         return await result
 
     @override
-    def _discard(self, item: TelemetryItem) -> None:
+    def _finish_item(self, item: TelemetryItem) -> None:
+        self._pending_points -= self._charges.popleft()
         if isinstance(item, (PendingMetrics, PendingTelemetry)):
             item.finish("unavailable")
 
@@ -255,13 +307,15 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
             except asyncio.QueueShutDown:
                 return
             try:
-                if len(batch) < self.batch_size:
+                if len(batch) < self.batch_size and not requests_flush(batch[0]):
+                    deadline = loop.time() + self.flush_interval
                     try:
-                        async with asyncio.timeout_at(
-                            loop.time() + self.flush_interval
-                        ):
+                        async with asyncio.timeout_at(deadline):
                             while len(batch) < self.batch_size:
-                                batch.append(await self._queue.get())
+                                item = await self._queue.get()
+                                batch.append(item)
+                                if requests_flush(item):
+                                    break
                     except TimeoutError, asyncio.QueueShutDown:
                         pass
 
@@ -279,5 +333,5 @@ class TelemetryWorker(BaseAsyncWorker[TelemetryItem]):
             finally:
                 # Is called if we get CancelledError or any other error
                 for item in batch:
-                    self._discard(item)
+                    self._finish_item(item)
                     self._queue.task_done()

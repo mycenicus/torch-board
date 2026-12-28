@@ -21,6 +21,7 @@ from board.db.database import TelemetryBase
 from board.db.models import Experiment, IngestionReceipt, MetricFloat, Run
 from board.telemetry.processor import MAX_METRICS_PER_FLUSH, process_telemetry_messages
 from board.telemetry.protocol import PROTOCOL_VERSION, TelemetryMessage, TelemetrySource
+from board.telemetry.schemas import MAX_METRICS_PER_BATCH
 
 
 async def measure(
@@ -106,8 +107,11 @@ async def main() -> None:
         or any(not 1 <= size <= 200 for size in args.batch_sizes)
     ):
         parser.error("Use positive message/repetition counts and batch sizes of 1–200")
-    if args.attention_layers is not None and not 1 <= args.attention_layers <= 42:
-        parser.error("Use 1–42 attention layers (256 samples per request maximum)")
+    if (
+        args.attention_layers is not None
+        and not 1 <= args.attention_layers <= MAX_METRICS_PER_BATCH // 6
+    ):
+        parser.error(f"Use 1–{MAX_METRICS_PER_BATCH // 6} attention layers")
     names = (
         Workload(steps=1, layers=args.attention_layers, batch_steps=1).names
         if args.attention_layers is not None
