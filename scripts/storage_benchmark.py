@@ -200,14 +200,9 @@ async def populate(
     async def flush() -> None:
         nonlocal count, receipt_count, batch_points
         tick = perf_counter()
-        # Current schema calls the normal implementation, while alternatives
-        # override only the observation insert callback.
-        if storage.series is None:
-            outcomes, records = await persist_metrics(factory, batch)
-        else:
-            outcomes, records = await persist_metrics(
-                factory, batch, insert_rows=storage.writer
-            )
+        outcomes, records = await persist_metrics(
+            factory, batch, insert_rows=storage.writer
+        )
         times.append(perf_counter() - tick)
         assert outcomes == ["committed"] * len(batch)
         assert len(records) == batch_points
@@ -361,7 +356,14 @@ async def catalog_and_cursor(
 ) -> Report:
     metric = storage.metric
     base = run_points(storage)
-    points = base.subquery()
+    points = base.add_columns(
+        func.row_number()
+        .over(
+            partition_by=base.selected_columns.series,
+            order_by=(metric.c.step.desc(), metric.c.id.desc()),
+        )
+        .label("position")
+    ).subquery()
     stats = (
         select(
             points.c.series,
@@ -370,7 +372,7 @@ async def catalog_and_cursor(
                 "nonfinite_count"
             ),
             func.min(points.c.step).label("first"),
-            func.max(points.c.id).label("latest"),
+            func.max(case((points.c.position == 1, points.c.id))).label("latest"),
         )
         .group_by(points.c.series)
         .subquery()

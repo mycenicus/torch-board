@@ -1,6 +1,9 @@
 # Dashboard measurements
 
-Start with **B4** for predictable multi-run recovery for the dashboard prototype. Keep global observation IDs for
+See the [B1 catalog ordering comparison](catalog-order.md) for updated write costs. Earlier reports used highest ID for summaries.
+The [production B4 comparison](b4-ingestion.md) measures the schema switch against the original writer over SQLite and HTTP.
+
+B4 is the production layout for multi-run recovery. Keep global observation IDs for
 recovery. Use the catalog for tile discovery and raw columns for short ranges.
 For long ranges, request first, minimum, maximum and last per bucket (M4)
 with separate nonfinite annotations. Requery the visible range on zoom.

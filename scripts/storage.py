@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -21,7 +21,6 @@ from sqlalchemy import (
     PrimaryKeyConstraint,
     Table,
     UniqueConstraint,
-    func,
     insert,
     select,
     update,
@@ -38,14 +37,66 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.types import SmallInteger
 
 from board.api.schemas import MetricFloatResponse
+from board.db.catalog import CatalogBatch
 from board.db.database import TelemetryBase, TZDateTime, configure_sqlite_engine_runtime
-from board.db.models import Experiment, IngestionReceipt, MetricFloat, Run
-from board.db.writer import MetricRowWriter, insert_metric_rows
+from board.db.models import Experiment, IngestionReceipt, Run
+from board.db.writer import (
+    CATALOG,
+    METRICS,
+    MetricRow,
+    MetricRowWriter,
+    insert_metric_rows,
+)
+from board.db.writer import SERIES as PRODUCTION_SERIES
 
 RUN_IDS = ("a" * 32, "b" * 32, *(f"{i:032x}" for i in range(2, 128)))
 RUN_UUIDS = tuple(UUID(value) for value in RUN_IDS)
-METRIC = cast(Table, MetricFloat.__table__)
 COMMON = [cast(Table, model.__table__) for model in (Experiment, Run, IngestionReceipt)]
+
+
+class LegacyBase(DeclarativeBase):
+    pass
+
+
+for table in COMMON:
+    table.to_metadata(LegacyBase.metadata)
+
+
+class LegacyMetric(LegacyBase):
+    __tablename__: str = "metric"
+    __table_args__ = (
+        CheckConstraint(
+            "(nonfinite = 0 AND value IS NOT NULL) "
+            "OR (nonfinite IN (1, 2, 3) AND value IS NULL)",
+            name="value_matches_nonfinite",
+        ),
+        {"sqlite_autoincrement": True},
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(ForeignKey("run.id"))
+    name: Mapped[str] = mapped_column(
+        CheckConstraint("length(name) > 0", name="name_not_empty")
+    )
+    value: Mapped[float | None] = mapped_column()
+    nonfinite: Mapped[int] = mapped_column(SmallInteger, server_default="0")
+    step: Mapped[int] = mapped_column(
+        CheckConstraint("step >= 0", name="step_positive")
+    )
+    recorded_at: Mapped[datetime] = mapped_column(
+        TZDateTime, default=lambda: datetime.now(UTC)
+    )
+
+
+METRIC = cast(Table, LegacyMetric.__table__)
+
+
+async def insert_legacy_rows(
+    session: AsyncSession, rows: list[MetricRow]
+) -> list[MetricFloatResponse]:
+    result = await session.execute(insert(METRIC).returning(*METRIC.c), rows)
+    return [MetricFloatResponse.model_validate(row) for row in result.mappings()]
+
 
 RUN_NAME = ("run_id", "name")
 SERIES = ("series_id",)
@@ -177,11 +228,13 @@ class Storage:
     @property
     def writer(self) -> MetricRowWriter:
         if self.series is None:
+            return insert_legacy_rows
+        if self.candidate.code == "B4":
             return insert_metric_rows
         return self.insert_normalized
 
     async def insert_normalized(
-        self, session: AsyncSession, rows: list[dict[str, object]]
+        self, session: AsyncSession, rows: list[MetricRow]
     ) -> list[MetricFloatResponse]:
         assert self.series is not None
         series = self.series
@@ -234,7 +287,7 @@ class Storage:
             insert(self.metric).returning(*self.metric.c), payload
         )
         records = []
-        catalog_entries: dict[int, dict[str, Any]] = {}
+        summaries = CatalogBatch()
         for mapping in result.mappings():
             series_id = mapping["series_id"]
             run_id, name = identities[series_id]
@@ -251,52 +304,17 @@ class Storage:
             )
             records.append(record)
             if self.catalog is not None:
-                entry = catalog_entries.setdefault(
-                    series_id,
-                    {
-                        "series_id": series_id,
-                        "point_count": 0,
-                        "nonfinite_count": 0,
-                        "first_step": record.step,
-                        "latest_id": 0,
-                    },
-                )
-                entry["point_count"] += 1
-                entry["nonfinite_count"] += int(record.nonfinite != 0)
-                entry["first_step"] = min(entry["first_step"], record.step)
-                if record.id > entry["latest_id"]:
-                    entry.update(
-                        latest_id=record.id,
-                        latest_step=record.step,
-                        latest_value=record.value,
-                        latest_nonfinite=record.nonfinite,
-                    )
+                summaries.add(series_id, record)
 
         if self.catalog is not None:
-            table = self.catalog
-            stmt = sqlite_insert(table)
-            excluded = stmt.excluded
-            await session.execute(
-                stmt.on_conflict_do_update(
-                    index_elements=[table.c.series_id],
-                    set_={
-                        "point_count": table.c.point_count + excluded.point_count,
-                        "nonfinite_count": table.c.nonfinite_count
-                        + excluded.nonfinite_count,
-                        "first_step": func.min(table.c.first_step, excluded.first_step),
-                        "latest_id": excluded.latest_id,
-                        "latest_step": excluded.latest_step,
-                        "latest_value": excluded.latest_value,
-                        "latest_nonfinite": excluded.latest_nonfinite,
-                    },
-                ),
-                list(catalog_entries.values()),
-            )
+            await summaries.flush(session, self.catalog)
         return records
 
 
 def define_storage(candidate: Candidate) -> Storage:
-    """Reuse the production MetricFloat mapping for the three current-layout experiments."""
+    """Bind B4 to the application schema and isolate experimental mappings."""
+    if candidate.code == "B4":
+        return Storage(candidate, METRICS, PRODUCTION_SERIES, catalog=CATALOG)
     if not candidate.uses_series:
         return Storage(candidate, METRIC)
 
@@ -426,25 +444,30 @@ async def database(
     storage = define_storage(candidate)
     async with open_database(path) as (engine, factory):
         async with engine.begin() as conn:
-            await conn.run_sync(
-                lambda sync: TelemetryBase.metadata.create_all(
-                    sync, tables=COMMON + ([METRIC] if storage.series is None else [])
-                )
-            )
-            if storage.series is not None:
-                tables = [storage.series, storage.metric]
-                if storage.allocator is not None:
-                    tables.append(storage.allocator)
-                if storage.catalog is not None:
-                    tables.append(storage.catalog)
+            if candidate.code == "B4":
+                await conn.run_sync(TelemetryBase.metadata.create_all)
+            else:
                 await conn.run_sync(
-                    lambda sync: storage.metric.metadata.create_all(sync, tables=tables)
+                    lambda sync: TelemetryBase.metadata.create_all(sync, tables=COMMON)
                 )
-                if storage.allocator is not None:
-                    await conn.execute(
-                        insert(storage.allocator).values(singleton=1, last_id=0)
+                if storage.series is None:
+                    await conn.run_sync(METRIC.create)
+                if storage.series is not None:
+                    tables = [storage.series, storage.metric]
+                    if storage.allocator is not None:
+                        tables.append(storage.allocator)
+                    if storage.catalog is not None:
+                        tables.append(storage.catalog)
+                    await conn.run_sync(
+                        lambda sync: storage.metric.metadata.create_all(
+                            sync, tables=tables
+                        )
                     )
-            await conn.run_sync(create_indexes, storage)
+                    if storage.allocator is not None:
+                        await conn.execute(
+                            insert(storage.allocator).values(singleton=1, last_id=0)
+                        )
+                await conn.run_sync(create_indexes, storage)
         async with factory.begin() as session:
             session.add_all(
                 [

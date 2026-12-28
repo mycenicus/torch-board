@@ -10,12 +10,13 @@ or whatever other usecase you might think of
 
 import os
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, override
 from uuid import uuid4
 
-from sqlalchemy import Dialect, event, select
+from sqlalchemy import Dialect, event, select, text
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -104,6 +105,42 @@ if IS_IN_MEMORY_DB:
     engine_options["poolclass"] = AsyncAdaptedQueuePool
 else:
     DATABASE_DIR.mkdir(parents=True, exist_ok=True)
+
+
+@dataclass(frozen=True)
+class DBLimits:
+    max_vars: int
+
+    def calc_chunk_size(self, binds_per_key: int) -> int:
+        if not 0 < binds_per_key <= self.max_vars:
+            raise ValueError("A lookup key must fit within SQLite's variable limit")
+        return self.max_vars // binds_per_key
+
+
+async def sqlite_limits(session: AsyncSession) -> DBLimits:
+    """Cache the compile-time ceiling for the physical connection in this transaction."""
+    connection = await session.connection()
+    limits = connection.info.get("board.sqlite_limits")
+    if isinstance(limits, DBLimits):
+        return limits
+
+    version_str = await connection.scalar(text("SELECT sqlite_version()"))
+    version_tuple = tuple(int(p) for p in version_str.split(".")[:3])
+    maximum = 32_766 if version_tuple >= (3, 32, 0) else 999
+
+    # check if PRAGMA compile_options redefines it
+    options = await connection.scalars(text("PRAGMA compile_options"))
+    maximum = next(
+        (
+            int(option.split("=", 1)[1])
+            for option in options
+            if option.startswith("MAX_VARIABLE_NUMBER=")
+        ),
+        999,  # Conservative when SQLite omits compile-option diagnostics.
+    )
+    limits = DBLimits(maximum)
+    connection.info["board.sqlite_limits"] = limits
+    return limits
 
 
 def configure_sqlite_engine_runtime(target: AsyncEngine, *, file_backed: bool) -> None:

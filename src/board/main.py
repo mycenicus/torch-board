@@ -40,7 +40,7 @@ from board.db.database import (
     check_database_schema,
     get_db,
 )
-from board.db.models import Experiment, MetricFloat, Run
+from board.db.models import Experiment, MetricFloat, MetricSeries, Run
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.processor import process_telemetry_messages
 from board.telemetry.protocol import TelemetryMessage
@@ -360,25 +360,38 @@ async def get_run_metrics(
     session: SessionDep,
     after_id: Annotated[int | None, Query(ge=0)] = None,
     limit: Annotated[int, Query(ge=1, le=5000)] = 500,
-) -> list[MetricFloat]:
+) -> list[MetricFloatResponse]:
     run = await session.get(Run, run_id)
     if run is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found"
         )
 
-    statement = select(MetricFloat).where(MetricFloat.run_id == run_id)
+    statement = (
+        select(
+            MetricFloat.id,
+            MetricSeries.run_id,
+            MetricSeries.name,
+            MetricFloat.value,
+            MetricFloat.nonfinite,
+            MetricFloat.step,
+            MetricFloat.recorded_at,
+        )
+        .join(MetricSeries, MetricSeries.id == MetricFloat.series_id)
+        .where(MetricSeries.run_id == run_id)
+    )
 
     if after_id is None:
-        statement = statement.order_by(MetricFloat.step.asc(), MetricFloat.id.asc())
+        statement = statement.order_by(MetricFloat.step, MetricFloat.id)
     else:
         statement = (
             statement.where(MetricFloat.id > after_id)
-            .order_by(MetricFloat.id.asc())
+            .order_by(MetricFloat.id)
             .limit(limit)
         )
-    result = await session.scalars(statement)
-    return list(result.all())
+
+    result = await session.execute(statement)
+    return [MetricFloatResponse.model_validate(row) for row in result.mappings()]
 
 
 @app.websocket("/ws/runs/{run_id}")

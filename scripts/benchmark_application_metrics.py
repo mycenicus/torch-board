@@ -157,7 +157,7 @@ async def main() -> None:
                     reads.update(
                         await catalog_and_cursor(factory, storage, args.read_repeat)
                     )
-                    if args.legacy_api and storage.series is None:
+                    if args.legacy_api and name == "B4":
                         reads.update(await legacy_api(factory, args.read_repeat))
                     size = await database_stats(factory, path)
                     result = {
