@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.orm import selectinload
 
 from board.db.database import TelemetryBase, configure_sqlite_engine_runtime
-from board.db.models import Experiment, MetricFloat, Run
+from board.db.models import Experiment, MetricFloat, MetricSeries, Run
 
 
 @pytest.fixture
@@ -148,7 +148,12 @@ async def test_loaded_timestamps_are_normalized_to_utc(db_session: AsyncSession)
         started_at=original,
         finished_at=original,
     )
-    metric = MetricFloat(run=run, name="loss", step=1, value=0.5, recorded_at=original)
+    metric = MetricFloat(
+        series=MetricSeries(run=run, name="loss"),
+        step=1,
+        value=0.5,
+        recorded_at=original,
+    )
     db_session.add(metric)
     await db_session.commit()
     db_session.expunge_all()
@@ -200,7 +205,12 @@ async def test_database_rejects_invalid_metric_encoding(
     experiment = Experiment(name="experiment")
     run = Run(experiment=experiment, name="run", model_name="model")
     db_session.add(
-        MetricFloat(run=run, name="loss", step=1, value=value, nonfinite=nonfinite)
+        MetricFloat(
+            series=MetricSeries(run=run, name="loss"),
+            step=1,
+            value=value,
+            nonfinite=nonfinite,
+        )
     )
     with pytest.raises(IntegrityError, match="value_matches_nonfinite"):
         await db_session.flush()
@@ -211,10 +221,10 @@ async def test_metricfloat_rejects_empty_name(db_session: AsyncSession):
     """Check CHECK length(name) > 0 constraint works"""
     experiment = Experiment(name="Test experiment")
     run = Run(name="Run 1", model_name="transformer")
-    metric = MetricFloat(name="", value=0.42, step=0)
+    metric = MetricFloat(series=MetricSeries(name=""), value=0.42, step=0)
 
     experiment.runs.append(run)
-    run.metrics.append(metric)
+    run.series.append(metric.series)
 
     db_session.add(experiment)
     with pytest.raises(IntegrityError):
@@ -226,10 +236,10 @@ async def test_metricfloat_rejects_negative_step(db_session: AsyncSession):
     """Check CHECK step >= 0 constraint works"""
     experiment = Experiment(name="Test experiment")
     run = Run(name="Run 1", model_name="transformer")
-    metric = MetricFloat(name="loss", value=0.42, step=-1)
+    metric = MetricFloat(series=MetricSeries(name="loss"), value=0.42, step=-1)
 
     experiment.runs.append(run)
-    run.metrics.append(metric)
+    run.series.append(metric.series)
 
     db_session.add(experiment)
     with pytest.raises(IntegrityError):
@@ -240,21 +250,21 @@ def test_create_multiple_metricfloat():
     """Test two-way relationships"""
     experiment = Experiment(name="Test experiment")
     run = Run(name="Run 1", model_name="transformer")
-    metric1 = MetricFloat(name="loss", value=0.42, step=0)
-    metric2 = MetricFloat(name="lr", value=0.001, step=0)
+    metric1 = MetricFloat(series=MetricSeries(name="loss"), value=0.42, step=0)
+    metric2 = MetricFloat(series=MetricSeries(name="lr"), value=0.001, step=0)
 
     experiment.runs.append(run)
-    run.metrics.append(metric1)
-    run.metrics.append(metric2)
+    run.series.append(metric1.series)
+    run.series.append(metric2.series)
 
-    assert experiment.runs[0].metrics[0].name == "loss"
-    assert experiment.runs[0].metrics[1].name == "lr"
+    assert experiment.runs[0].series[0].name == "loss"
+    assert experiment.runs[0].series[1].name == "lr"
 
-    assert metric1.run.name == "Run 1"
-    assert metric2.run.name == "Run 1"
+    assert metric1.series.run.name == "Run 1"
+    assert metric2.series.run.name == "Run 1"
 
-    assert metric1.run.experiment.name == "Test experiment"
-    assert metric2.run.experiment.name == "Test experiment"
+    assert metric1.series.run.experiment.name == "Test experiment"
+    assert metric2.series.run.experiment.name == "Test experiment"
 
 
 @pytest.mark.anyio
@@ -265,21 +275,23 @@ async def test_persistance(db_session: AsyncSession):
     """
     experiment = Experiment(name="Test experiment")
     run = Run(name="Run 1", model_name="transformer")
-    metric1 = MetricFloat(name="loss", value=0.42, step=0)
-    metric2 = MetricFloat(name="lr", value=0.001, step=0)
+    metric1 = MetricFloat(series=MetricSeries(name="loss"), value=0.42, step=0)
+    metric2 = MetricFloat(series=MetricSeries(name="lr"), value=0.001, step=0)
 
     experiment.runs.append(run)
-    run.metrics.append(metric1)
-    run.metrics.append(metric2)
+    run.series.append(metric1.series)
+    run.series.append(metric2.series)
 
     db_session.add(experiment)
     await db_session.commit()
     db_session.expire_all()
 
-    stmt = select(Run).options(selectinload(Run.metrics))
+    stmt = select(Run).options(
+        selectinload(Run.series).selectinload(MetricSeries.points)
+    )
     loaded_run = (await db_session.execute(stmt)).scalar_one()
 
-    assert len(loaded_run.metrics) == 2
+    assert len(loaded_run.series) == 2
 
-    assert loaded_run.metrics[0].name == "loss"
-    assert loaded_run.metrics[1].name == "lr"
+    assert {s.name for s in loaded_run.series} == {"loss", "lr"}
+    assert all(len(s.points) == 1 for s in loaded_run.series)

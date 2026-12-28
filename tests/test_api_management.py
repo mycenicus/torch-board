@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from board.db.database import TelemetryBase, get_db
-from board.db.models import Experiment, MetricFloat, Run
+from board.db.models import Experiment, MetricFloat, MetricSeries, Run
 from board.main import app
 
 
@@ -437,12 +437,18 @@ async def create_run_with_metrics(
         )
 
         # Intentionally insert metrics out of step order.
-        run.metrics = [
-            MetricFloat(name="lr", value=0.001, step=2),
-            MetricFloat(name="loss", value=0.9, step=1),
-            MetricFloat(name="gradient_norm", value=1.5, step=1),
-            MetricFloat(name="loss", value=0.7, step=2),
-        ]
+        series = {
+            name: MetricSeries(run=run, name=name)
+            for name in ("lr", "loss", "gradient_norm")
+        }
+        session.add_all(
+            [
+                MetricFloat(id=1, series=series["lr"], value=0.001, step=2),
+                MetricFloat(id=2, series=series["loss"], value=0.9, step=1),
+                MetricFloat(id=3, series=series["gradient_norm"], value=1.5, step=1),
+                MetricFloat(id=4, series=series["loss"], value=0.7, step=2),
+            ]
+        )
 
         session.add(experiment)
         await session.commit()

@@ -58,7 +58,7 @@ def test_fresh_db_gets_upgraded(alembic_config: Config):
     assert "experiment" in table_names
     assert "run" in table_names
     assert "alembic_version" in table_names
-    assert "metric" in table_names
+    assert {"metric", "metric_series", "metric_catalog"} <= table_names
     assert "ingestion_receipt" in table_names
 
 
@@ -80,6 +80,35 @@ def test_upgrade_creates_correct_schema(alembic_config: Config):
             index["column_names"] == ["run_id", "scope", "request_id"]
             for index in inspector.get_indexes("ingestion_receipt")
         )
+
+        assert {column["name"] for column in inspector.get_columns("metric")} == {
+            "id",
+            "series_id",
+            "step",
+            "value",
+            "nonfinite",
+            "recorded_at",
+        }
+        assert {
+            index["name"]: index["column_names"]
+            for index in inspector.get_indexes("metric")
+        } == {
+            "metric_history": ["series_id", "step", "id", "value", "nonfinite"],
+            "metric_cursor": ["series_id", "id"],
+        }
+        assert any(
+            constraint["column_names"] == ["run_id", "name"]
+            for constraint in inspector.get_unique_constraints("metric_series")
+        )
+        for table, column, parent in [
+            ("metric", "series_id", "metric_series"),
+            ("metric_series", "run_id", "run"),
+            ("metric_catalog", "series_id", "metric_series"),
+        ]:
+            assert any(
+                fk["constrained_columns"] == [column] and fk["referred_table"] == parent
+                for fk in inspector.get_foreign_keys(table)
+            )
 
         # Check the Run primary key
         primary_key = inspector.get_pk_constraint("run")
@@ -125,7 +154,7 @@ def test_downgrade_removes_schema(alembic_config: Config):
 
     assert "experiment" not in table_names
     assert "run" not in table_names
-    assert "metric" not in table_names
+    assert {"metric", "metric_series", "metric_catalog"}.isdisjoint(table_names)
     assert "ingestion_receipt" not in table_names
 
 
@@ -168,9 +197,14 @@ def test_initial_schema_preserves_monotonic_metric_ids(alembic_config: Config) -
             )
             conn.execute(
                 text(
-                    "INSERT INTO metric (id, run_id, name, value, nonfinite, step, recorded_at) "
-                    "SELECT 9, id, 'loss', 0.5, 0, 1, CURRENT_TIMESTAMP FROM run "
-                    "UNION ALL SELECT 10, id, 'loss', NULL, 2, 2, CURRENT_TIMESTAMP FROM run"
+                    "INSERT INTO metric_series (run_id, name) SELECT id, 'loss' FROM run"
+                )
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO metric (id, series_id, value, nonfinite, step, recorded_at) "
+                    "SELECT 9, id, 0.5, 0, 1, CURRENT_TIMESTAMP FROM metric_series "
+                    "UNION ALL SELECT 10, id, NULL, 2, 2, CURRENT_TIMESTAMP FROM metric_series"
                 )
             )
 
@@ -181,8 +215,8 @@ def test_initial_schema_preserves_monotonic_metric_ids(alembic_config: Config) -
             conn.execute(text("DELETE FROM metric WHERE id = 10"))
             new_id = conn.execute(
                 text(
-                    "INSERT INTO metric (run_id, name, value, step, recorded_at) "
-                    "SELECT id, 'loss', 0.2, 3, CURRENT_TIMESTAMP FROM run RETURNING id"
+                    "INSERT INTO metric (series_id, value, step, recorded_at) "
+                    "SELECT id, 0.2, 3, CURRENT_TIMESTAMP FROM metric_series RETURNING id"
                 )
             ).scalar_one()
             assert new_id > 10
@@ -192,8 +226,8 @@ def test_initial_schema_preserves_monotonic_metric_ids(alembic_config: Config) -
 
 def test_single_initial_revision(alembic_config: Config):
     script = ScriptDirectory.from_config(alembic_config)
-    assert script.get_bases() == ["e73f6acb412d"]
-    assert script.get_heads() == ["e73f6acb412d"]
+    assert script.get_bases() == ["9866ff292a3a"]
+    assert script.get_heads() == ["9866ff292a3a"]
     assert len(list(script.walk_revisions())) == 1
 
 

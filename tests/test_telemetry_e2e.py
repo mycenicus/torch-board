@@ -32,7 +32,13 @@ from sqlalchemy.ext.asyncio import (
 from board import main
 from board.api.schemas import MetricFloatResponse, RunMetricsRequest
 from board.db.database import TelemetryBase, configure_sqlite_engine_runtime, get_db
-from board.db.models import Experiment, IngestionReceipt, MetricFloat, Run
+from board.db.models import (
+    Experiment,
+    IngestionReceipt,
+    MetricCatalog,
+    MetricFloat,
+    Run,
+)
 from board.db.writer import MetricWrite, persist_metrics
 from board.telemetry import processor
 from board.telemetry.connections import WebSocketsManager
@@ -738,7 +744,7 @@ async def test_failed_core_flush_rolls_back_and_writer_recovers(
         await session.execute(
             text(
                 "CREATE TRIGGER fail_metric BEFORE INSERT ON metric "
-                "WHEN NEW.name = 'reject' "
+                "WHEN (SELECT name FROM metric_series WHERE id = NEW.series_id) = 'reject' "
                 "BEGIN SELECT RAISE(ABORT, 'simulated failure'); END"
             )
         )
@@ -988,10 +994,10 @@ async def test_websocket_receives_only_committed_metrics_and_status(
             # This runs in the actual subscriber sender task.
             if message["type"] == "metric_update":
                 async with test_session_factory() as session:
-                    assert (
-                        await session.get(MetricFloat, message["metric"]["id"])
-                        is not None
-                    )
+                    point = await session.get(MetricFloat, message["metric"]["id"])
+                    assert point is not None
+                    summary = await session.get(MetricCatalog, point.series_id)
+                    assert summary is not None and summary.point_count >= 1
             else:
                 async with test_session_factory() as session:
                     run = await session.get(Run, run_id)
