@@ -5,7 +5,12 @@ from uuid import UUID
 from pydantic import ConfigDict, Field
 
 from board.telemetry.protocol import StrictModel
-from board.telemetry.schemas import MAX_METRIC_STEP, MetricName, MetricValue
+from board.telemetry.schemas import (
+    MAX_METRIC_STEP,
+    MAX_METRICS_PER_BATCH,
+    MetricName,
+    MetricValue,
+)
 
 
 class ExperimentRequest(StrictModel):
@@ -78,7 +83,9 @@ class RunMetricsRequest(StrictModel):
     """
 
     step: int = Field(ge=0, le=MAX_METRIC_STEP)
-    metrics: list[MetricFloatRequest] = Field(min_length=1, max_length=256)
+    metrics: list[MetricFloatRequest] = Field(
+        min_length=1, max_length=MAX_METRICS_PER_BATCH
+    )
 
 
 class RunMetricsCommited(StrictModel):

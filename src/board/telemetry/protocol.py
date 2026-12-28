@@ -7,6 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 PROTOCOL_VERSION = "0.3"
+FLUSH_EXTENSION = "board.flush"
 
 
 class StrictModel(BaseModel):
@@ -59,3 +60,17 @@ class TelemetryMessage(StrictModel):
             return value.astimezone(UTC)
         except OverflowError as exc:
             raise ValueError("timestamp is outside the supported UTC range") from exc
+
+    @field_validator("extensions")
+    @classmethod
+    def validate_flush_hint(cls, value: dict[str, Any]) -> dict[str, Any]:
+        if FLUSH_EXTENSION in value and not isinstance(value[FLUSH_EXTENSION], bool):
+            raise ValueError(f"{FLUSH_EXTENSION} must be a JSON boolean")
+        return value
+
+    @property
+    def flush_requested(self) -> bool:
+        return (
+            self.event_type == "metrics.batch"
+            and self.extensions.get(FLUSH_EXTENSION) is True
+        )

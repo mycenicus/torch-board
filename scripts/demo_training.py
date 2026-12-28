@@ -11,10 +11,12 @@ import time
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime
+from itertools import batched
 from uuid import uuid4
 
 API = "http://127.0.0.1:8000"
 FRONTEND = "http://127.0.0.1:5173"
+MAX_POINTS_PER_REQUEST = 4096
 
 
 class UnconfirmedTelemetryError(RuntimeError):
@@ -97,7 +99,7 @@ def send_event(
         "sequence": sequence,
         "event_type": event_type,
         "payload": payload,
-        "extensions": {},
+        "extensions": ({"board.flush": True} if event_type == "metrics.batch" else {}),
     }
     try:
         post_json("/api/v1/telemetry", envelope, retry_safe=True)
@@ -106,6 +108,27 @@ def send_event(
         raise UnconfirmedTelemetryError(
             f"Could not confirm telemetry event {message_id}"
         ) from error
+
+
+def send_step(
+    run_id: str,
+    sequence: int,
+    step: int,
+    metrics: list[dict[str, object]],
+) -> int:
+    """Return the next unused envelope sequence."""
+    if not metrics:
+        raise ValueError("A training step must contain at least one metric")
+
+    for chunk in batched(metrics, MAX_POINTS_PER_REQUEST):
+        send_event(
+            run_id,
+            sequence,
+            "metrics.batch",
+            {"step": step, "metrics": list(chunk)},
+        )
+        sequence += 1
+    return sequence
 
 
 def mark_run_failed(run_id: str, sequence: int) -> bool:
@@ -147,6 +170,7 @@ def main() -> None:
 
     rng = np.random.default_rng(args.seed)
 
+    sequence = 1
     try:
         send_event(run_id, 0, "run.status", {"status": "running"})
         for step in range(args.steps):
@@ -154,29 +178,23 @@ def main() -> None:
             noise = rng.normal(loc=0.0, scale=0.025)
             loss = max(0.0, float(trend + noise))
 
-            send_event(
-                run_id,
-                step + 1,
-                "metrics.batch",
-                {
-                    "step": step,
-                    "metrics": [{"name": "loss", "value": loss}],
-                },
+            sequence = send_step(
+                run_id, sequence, step, [{"name": "loss", "value": loss}]
             )
             print(f"step={step:03d} loss={loss:.4f}")
             time.sleep(args.interval)
 
-        send_event(run_id, args.steps + 1, "run.status", {"status": "completed"})
+        send_event(run_id, sequence, "run.status", {"status": "completed"})
     except UnconfirmedTelemetryError as error:
         print(f"Demo stopped with unconfirmed telemetry: {error}")
         raise
     except KeyboardInterrupt:
-        if mark_run_failed(run_id, args.steps + 1):
+        if mark_run_failed(run_id, sequence):
             print("\nDemo stopped; run marked failed.")
         else:
             print("\nDemo stopped; failed status could not be reported.")
     except Exception:
-        mark_run_failed(run_id, args.steps + 1)
+        mark_run_failed(run_id, sequence)
         raise
 
 

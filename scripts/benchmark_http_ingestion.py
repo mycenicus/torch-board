@@ -25,6 +25,8 @@ from storage import open_database  # pyright: ignore[reportImplicitRelativeImpor
 from storage_benchmark import Workload, sqlite_version  # pyright: ignore[reportImplicitRelativeImport]
 
 from board.db.models import IngestionReceipt, MetricFloat
+from board.telemetry.protocol import FLUSH_EXTENSION
+from board.telemetry.schemas import MAX_METRICS_PER_BATCH
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 Endpoint = Literal["telemetry", "metrics"]
@@ -147,6 +149,8 @@ async def measure(
     concurrency: int,
     seconds: float,
     metric_names: list[str],
+    *,
+    flush_hint: bool = False,
 ) -> Measurement:
     samples = len(metric_names)
     async with AsyncExitStack() as stack:
@@ -213,6 +217,8 @@ async def measure(
                         "event_type": "metrics.batch",
                         "payload": payload,
                     }
+                    if flush_hint:
+                        body["extensions"] = {FLUSH_EXTENSION: True}
                 else:
                     headers = {"Idempotency-Key": request_id}
 
@@ -288,16 +294,23 @@ async def main() -> None:
     )
     parser.add_argument("--workdir", type=Path, default=Path("data"))
     parser.add_argument("--output", type=Path, help="Optional machine-readable summary")
+    parser.add_argument(
+        "--flush-hint",
+        action="store_true",
+        help="Send board.flush on telemetry envelopes, retaining the configured worker window. Skip the direct route.",
+    )
     args = parser.parse_args()
+    if args.flush_hint and 0 in args.window_ms:
+        parser.error("Use a positive window to measure the hint with batching enabled")
     if args.attention_layers is not None:
-        if not 1 <= args.attention_layers <= 42:
-            parser.error("Use 1–42 layers so the request stays within 256 samples")
+        if not 1 <= args.attention_layers <= MAX_METRICS_PER_BATCH // 6:
+            parser.error(f"Use 1–{MAX_METRICS_PER_BATCH // 6} attention layers")
         metric_names = Workload(
             steps=1, layers=args.attention_layers, batch_steps=1
         ).names
     else:
-        if not 1 <= args.samples <= 256:
-            parser.error("Use 1–256 samples per request")
+        if not 1 <= args.samples <= MAX_METRICS_PER_BATCH:
+            parser.error(f"Use 1–{MAX_METRICS_PER_BATCH} samples per request")
         metric_names = [f"metric_{i}" for i in range(args.samples)]
     samples = len(metric_names)
     if (
@@ -305,10 +318,10 @@ async def main() -> None:
         or args.seconds <= 0
         or any(value <= 0 for value in args.concurrency)
         or any(value < 0 for value in args.window_ms)
-        or not 1 <= samples <= 256
+        or not 1 <= samples <= MAX_METRICS_PER_BATCH
     ):
         parser.error(
-            "Use positive duration/concurrency, nonnegative windows and 1–256 samples per request"
+            f"Use positive duration/concurrency, nonnegative windows and 1–{MAX_METRICS_PER_BATCH} samples per request"
         )
 
     print(
@@ -322,21 +335,35 @@ async def main() -> None:
     args.workdir.mkdir(parents=True, exist_ok=True)
     measurements = []
     version = ""
+    endpoints: tuple[Endpoint, ...] = (
+        ("telemetry",) if args.flush_hint else ("telemetry", "metrics")
+    )
+    if args.flush_hint:
+        print("Telemetry flush hint enabled", flush=True)
     for window_ms in args.window_ms:
         for concurrency in args.concurrency:
-            for endpoint in ("telemetry", "metrics"):
+            for endpoint in endpoints:
                 with TemporaryDirectory(
                     prefix="torch-board-http-benchmark-", dir=args.workdir.resolve()
                 ) as temp:
                     with server(Path(temp), window_ms) as (url, database):
                         result = await measure(
-                            url, endpoint, concurrency, args.seconds, metric_names
+                            url,
+                            endpoint,
+                            concurrency,
+                            args.seconds,
+                            metric_names,
+                            flush_hint=args.flush_hint,
                         )
                     metrics, receipts, version = await verify(database, result, samples)
                     # The experiment and run creation each commit once; measurements
                     # contain only metric requests, with one transaction per flush.
                     commits = int((Path(temp) / "commits.txt").read_text()) - 2
-                    if window_ms == 0 and not result.errors and commits != receipts:
+                    if (
+                        (window_ms == 0 or args.flush_hint)
+                        and not result.errors
+                        and commits != receipts
+                    ):
                         raise RuntimeError(
                             "Unbatched requests did not each commit once"
                         )
@@ -354,6 +381,7 @@ async def main() -> None:
                     measurements.append(
                         {
                             "window_ms": window_ms,
+                            "flush_hint": args.flush_hint,
                             "endpoint": endpoint,
                             "concurrency": concurrency,
                             "successful_requests": count,

@@ -7,7 +7,7 @@ from pydantic import AfterValidator, BeforeValidator, Field
 
 from board.telemetry.protocol import StrictModel
 
-MAX_METRICS_PER_BATCH = 256  # Bounded by WebSockets
+MAX_METRICS_PER_BATCH = 4_096
 MAX_METRIC_STEP = 2**63 - 1
 
 _NONFINITE_STRINGS = {
@@ -58,7 +58,6 @@ class MetricSample(StrictModel):
     unit: str | None = None
 
     # optional tags, e.g. {"device": "gpu0"}
-    # TODO: Currently discarded from db
     tags: dict[str, str] = Field(default_factory=dict)
 
 
