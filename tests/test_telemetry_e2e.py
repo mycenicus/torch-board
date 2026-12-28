@@ -773,7 +773,7 @@ async def test_direct_metric_rejects_missing_run(client: AsyncClient):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("count", [0, 257])
+@pytest.mark.parametrize("count", [0, 4097])
 async def test_direct_metric_rejects_invalid_sample_counts(
     client: AsyncClient, count: int
 ):
@@ -1473,3 +1473,134 @@ async def test_metric_claim_checks_status_after_concurrent_terminal_commit(
         if pending is not None and not pending.done():
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
+
+
+@pytest.mark.anyio
+async def test_hinted_request_commits_and_retries_identically(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    run_id = await create_run(test_session_factory)
+    worker = main.app.state.telemetry_worker
+    monkeypatch.setattr(worker, "flush_interval", 30.0)
+
+    message = await make_message(
+        run_id, "metrics.batch", metric_body(1), datetime.now(UTC)
+    )
+    message["extensions"] = {"board.flush": True}
+
+    async with asyncio.timeout(3):
+        first = await client.post("/api/v1/telemetry", json=message)
+        retry = await client.post("/api/v1/telemetry", json=message)
+
+    assert first.status_code == retry.status_code == 200
+    assert first.json()["duplicate"] is False
+    assert retry.json()["duplicate"] is True
+
+    # Restore the ordinary interval for the deliberately unhinted request.
+    monkeypatch.setattr(worker, "flush_interval", 0.01)
+    changed = {**message, "extensions": {"board.flush": False}}
+    conflict = await client.post("/api/v1/telemetry", json=changed)
+    assert conflict.status_code == 409
+
+    history = await client.get(f"/api/v1/runs/{run_id}/metrics")
+    assert len(history.json()) == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("count", [256, 768, 1000, 4096, 4097])
+@pytest.mark.parametrize("direct", [True, False])
+async def test_metric_request_boundaries(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    direct: bool,
+    count: int,
+):
+    run_id = await create_run(test_session_factory)
+    body: dict[str, Any] = {
+        "step": 42,
+        "metrics": [
+            {"name": f"grad_norm/h.{i}.attn", "value": float(i)} for i in range(count)
+        ],
+    }
+    url = f"/api/v1/runs/{run_id}/metrics"
+    if direct:
+        response = await post_metrics(client, url, body)
+    else:
+        envelope = await make_message(run_id, "metrics.batch", body, datetime.now(UTC))
+        envelope["extensions"] = {"board.flush": True}
+        response = await client.post("/api/v1/telemetry", json=envelope)
+
+    if count > 4096:
+        assert response.status_code == 422
+        assert (await client.get(url)).json() == []
+        return
+    assert response.status_code == (201 if direct else 200)
+    history = (await client.get(url)).json()
+    assert len(history) == count
+    assert {p["name"] for p in history} == {m["name"] for m in body["metrics"]}
+    assert all(p["step"] == 42 for p in history)
+
+
+@pytest.mark.anyio
+async def test_pending_point_budget_returns_retryable_503(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    run_id = await create_run(test_session_factory)
+    worker = main.app.state.telemetry_worker
+    monkeypatch.setattr(worker, "max_pending_points", 1)
+    body = {
+        "step": 1,
+        "metrics": [{"name": "loss", "value": 1.0}, {"name": "lr", "value": 0.1}],
+    }
+    message = await make_message(run_id, "metrics.batch", body, datetime.now(UTC))
+    message["extensions"] = {"board.flush": True}
+    result = await client.post("/api/v1/telemetry", json=message)
+    assert result.status_code == 503
+    assert result.headers["retry-after"] == "1"
+    assert worker.pending_points == 0
+    monkeypatch.setattr(worker, "max_pending_points", 2)
+    retry = await client.post("/api/v1/telemetry", json=message)
+    assert retry.status_code == 200 and retry.json()["duplicate"] is False
+
+
+@pytest.mark.anyio
+async def test_three_large_envelopes_split_at_transaction_limit(
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    run_id = await create_run(test_session_factory)
+    async with test_session_factory() as session:
+        engine = session.bind
+    assert isinstance(engine, AsyncEngine)
+    commits = 0
+
+    def committed(_connection: Connection) -> None:
+        nonlocal commits
+        commits += 1
+
+    points = [{"name": f"metric/{i}", "value": 1.0} for i in range(4096)]
+    requests = [
+        PendingMetrics(
+            run_id,
+            RunMetricsRequest.model_validate({"step":step,"metrics": points}),
+            datetime.now(UTC),
+            asyncio.get_running_loop().create_future(),
+            uuid4(),
+        )
+        for step in range(3)
+    ]
+    event.listen(engine.sync_engine,"commit", committed)
+    try:
+        await processor.process_telemetry_messages(requests, session_factory=test_session_factory)
+    finally:
+        event.remove(engine.sync_engine,"commit", committed)
+    assert commits == 2
+    assert [item.result.result() for item in requests] == ["committed"] * 3
+    async with test_session_factory() as session:
+        counts = await session.execute(
+            select(MetricFloat.step,func.count()).group_by(MetricFloat.step).order_by(MetricFloat.step)
+        )
+        assert counts.all() == [(0,4096),(1,4096),(2,4096)]

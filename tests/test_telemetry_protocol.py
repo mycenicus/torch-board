@@ -177,3 +177,47 @@ def test_commit_protocol_requires_a_client_message_id(message_data: dict[str, An
     message_data["message_id"] = str(message_id)
     message = TelemetryMessage.model_validate(message_data)
     assert message.message_id == message_id
+
+
+@pytest.mark.parametrize(
+    ("extensions", "expected"),
+    [
+        ({}, False),
+        ({"experiment_id": "test"}, False),
+        ({"board.flush": False}, False),
+        ({"board.flush": True}, True),
+    ],
+)
+def test_flush_hint(
+    message_data: dict[str, Any], extensions: dict[str, Any], expected: bool
+):
+    message = TelemetryMessage.model_validate(
+        {**message_data, "extensions": extensions}
+    )
+    assert message.flush_requested is expected
+    assert message.model_dump()["extensions"] == extensions
+
+
+@pytest.mark.parametrize("invalid", ["true", "false", "False", 1, 0, None, [], {}])
+def test_flush_hint_requires_json_boolean(
+    message_data: dict[str, Any], invalid: object
+):
+    with pytest.raises(ValidationError, match="must be a JSON boolean"):
+        TelemetryMessage.model_validate(
+            {
+                **message_data,
+                "extensions": {"board.flush": invalid},
+            }
+        )
+
+
+def test_status_does_not_request_metric_flush(message_data: dict[str, Any]):
+    message = TelemetryMessage.model_validate(
+        {
+            **message_data,
+            "event_type": "run.status",
+            "payload": {"status": "completed"},
+            "extensions": {"board.flush": True},
+        }
+    )
+    assert not message.flush_requested
