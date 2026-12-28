@@ -70,6 +70,7 @@ def test_event_retries_identical_envelope(
     )
 
     assert len(bodies) == 2 and bodies[0] == bodies[1]
+    assert json.loads(bodies[0])["extensions"] == {"board.flush": True}
     assert delays == [1.0 if failure == "503" else 0.25]
 
 
@@ -154,3 +155,38 @@ def test_demo_drains_metric_retries_before_terminal_event(
             "run.status",
         ]
         assert events[-1]["payload"] == {"status": "completed"}
+
+
+@pytest.mark.parametrize(
+    ("count", "sizes"),
+    [
+        (768, [768]),
+        (1000, [1000]),
+        (4096, [4096]),
+        (4097, [4096, 1]),
+        (9000, [4096, 4096, 808]),
+    ],
+)
+def test_send_step_chunks_in_order(
+    monkeypatch: pytest.MonkeyPatch, count: int, sizes: list[int]
+):
+    calls = []
+
+    def capture(run_id, sequence, event_type, payload):
+        calls.append((run_id, sequence, event_type, payload))
+
+    monkeypatch.setattr(demo, "send_event", capture)
+    points = [{"name": f"m{i}", "value": 0.25} for i in range(count)]
+    assert demo.send_step("run", 17, 99, points) == 17 + len(sizes)
+    assert [len(body["metrics"]) for _, _, _, body in calls] == sizes
+    assert [seq for _, seq, _, _ in calls] == list(range(17, 17 + len(sizes)))
+    assert all(
+        run == "run" and kind == "metrics.batch" and body["step"] == 99
+        for run, _, kind, body in calls
+    )
+    assert [point for _, _, _, body in calls for point in body["metrics"]] == points
+
+
+def test_empty_step_is_invalid():
+    with pytest.raises(ValueError, match="at least one metric"):
+        demo.send_step("run", 1, 0, [])
