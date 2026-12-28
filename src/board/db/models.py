@@ -2,7 +2,15 @@ from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import CheckConstraint, Enum, ForeignKey, Index, SmallInteger, String
+from sqlalchemy import (
+    CheckConstraint,
+    Enum,
+    ForeignKey,
+    Index,
+    SmallInteger,
+    String,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from board.db.database import TelemetryBase, TZDateTime
@@ -51,7 +59,7 @@ class Run(TelemetryBase):
     started_at:    Mapped[datetime | None]   = mapped_column(TZDateTime)
     finished_at:   Mapped[datetime | None]   = mapped_column(TZDateTime)
     experiment:    Mapped[Experiment]        = relationship(back_populates = "runs")
-    metrics:       Mapped[list[MetricFloat]] = relationship(back_populates="run")
+    series:        Mapped[list[MetricSeries]] = relationship(back_populates="run")
     # fmt: on
 
 
@@ -62,6 +70,24 @@ NONFINITE_NONE = 0
 NONFINITE_NAN = 1
 NONFINITE_POS_INF = 2
 NONFINITE_NEG_INF = 3
+
+
+class MetricSeries(TelemetryBase):
+    """Identify a metric by its run and original name."""
+
+    __tablename__: str = "metric_series"
+    __table_args__ = (
+        UniqueConstraint("run_id", "name", name="uq_metric_series_run_name"),
+    )
+
+    # fmt: off
+    id:     Mapped[int]               = mapped_column(primary_key=True)
+    run_id: Mapped[UUID]              = mapped_column(ForeignKey("run.id"))
+    name:   Mapped[str]               = mapped_column(CheckConstraint("length(name) > 0", name="name_not_empty")) # loss, lr, etc.
+
+    run:    Mapped[Run]               = relationship(back_populates="series")
+    points: Mapped[list[MetricFloat]] = relationship(back_populates="series")
+    # fmt: on
 
 
 class MetricFloat(TelemetryBase):
@@ -78,19 +104,52 @@ class MetricFloat(TelemetryBase):
             "OR (nonfinite IN (1, 2, 3) AND value IS NULL)",
             name="value_matches_nonfinite",
         ),
+        Index("metric_history", "series_id", "step", "id", "value", "nonfinite"),
+        Index("metric_cursor", "series_id", "id"),
         {"sqlite_autoincrement": True},
     )
 
     # fmt: off
     id:          Mapped[int]          = mapped_column(primary_key=True)
-    run:         Mapped[Run]          = relationship(back_populates="metrics")
-    run_id:      Mapped[UUID]         = mapped_column(ForeignKey("run.id"))
-    name:        Mapped[str]          = mapped_column(CheckConstraint("length(name) > 0", name="name_not_empty")) # loss, lr, etc.
+    series_id:   Mapped[int]          = mapped_column(ForeignKey("metric_series.id"))
+    step:        Mapped[int]          = mapped_column(CheckConstraint("step >= 0", name="step_positive"))
     value:       Mapped[float | None] = mapped_column()
     nonfinite:   Mapped[int]          = mapped_column(SmallInteger, default=NONFINITE_NONE, server_default="0")
-    step:        Mapped[int]          = mapped_column(CheckConstraint("step >= 0", name="step_positive"))
     recorded_at: Mapped[datetime]     = mapped_column(TZDateTime, default=utc_now)
+
+    series:      Mapped[MetricSeries] = relationship(back_populates="points")
+    # fmt: on
+
+
+class MetricCatalog(TelemetryBase):
+    """Transactional series counts and the observation with greatest (step, id)."""
+
+    __tablename__: str = "metric_catalog"
+    __table_args__ = (
+        CheckConstraint(
+            "(latest_nonfinite = 0 AND latest_value IS NOT NULL) "
+            "OR (latest_nonfinite IN (1, 2, 3) AND latest_value IS NULL)",
+            name="catalog_value_matches_nonfinite",
+        ),
+        CheckConstraint(
+            "first_step >= 0 AND latest_step >= first_step", name="catalog_step"
+        ),
+        CheckConstraint(
+            "point_count > 0 AND nonfinite_count BETWEEN 0 AND point_count",
+            name="catalog_counts",
+        ),
+    )
+
     # fmt: off
+    series_id:        Mapped[int]           = mapped_column(ForeignKey("metric_series.id"), primary_key=True)
+    point_count:      Mapped[int]           = mapped_column()
+    nonfinite_count:  Mapped[int]           = mapped_column()
+    first_step:       Mapped[int]           = mapped_column()
+    latest_id:        Mapped[int]           = mapped_column()
+    latest_step:      Mapped[int]           = mapped_column()
+    latest_value:     Mapped[float | None]  = mapped_column()
+    latest_nonfinite: Mapped[int]           = mapped_column(SmallInteger)
+    # fmt: on
 
 
 class IngestionReceipt(TelemetryBase):

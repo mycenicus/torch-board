@@ -2,12 +2,17 @@ import math
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import cast
+from itertools import batched
+from typing import TypedDict, cast
+from uuid import UUID
 
-from sqlalchemy import Table, insert
+from sqlalchemy import Table, insert, select, tuple_
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from board.api.schemas import MetricFloatResponse, RunMetricsRequest
+from board.db.catalog import CatalogBatch
+from board.db.database import sqlite_limits
 from board.db.idempotency import (
     TelemetryReceipt,
     TelemetryReceiptOutcome,
@@ -18,16 +23,38 @@ from board.db.models import (
     NONFINITE_NEG_INF,
     NONFINITE_NONE,
     NONFINITE_POS_INF,
+    MetricCatalog,
     MetricFloat,
+    MetricSeries,
     Run,
 )
 from board.telemetry.schemas import MetricBatch
 
 METRICS = cast(Table, MetricFloat.__table__)
+SERIES = cast(Table, MetricSeries.__table__)
+CATALOG = cast(Table, MetricCatalog.__table__)
 RUNS = cast(Table, Run.__table__)
 
+
+class MetricRow(TypedDict):
+    run_id: UUID
+    name: str
+    value: float | None
+    nonfinite: int
+    step: int
+    recorded_at: datetime
+
+
+class MetricFloatDict(TypedDict):
+    series_id: int
+    step: int
+    value: float | None
+    nonfinite: int
+    recorded_at: datetime
+
+
 MetricRowWriter = Callable[
-    [AsyncSession, list[dict[str, object]]], Awaitable[list[MetricFloatResponse]]
+    [AsyncSession, list[MetricRow]], Awaitable[list[MetricFloatResponse]]
 ]
 
 
@@ -48,11 +75,89 @@ def encode_metric_value(value: float) -> tuple[float | None, int]:
     return None, NONFINITE_NEG_INF
 
 
+async def resolve_series(
+    session: AsyncSession, rows: list[MetricRow]
+) -> dict[tuple[UUID, str], int]:
+    # Called inside a transaction. Function never commits, if transaction fails
+    # this also should fail
+    keys = {(row["run_id"], row["name"]) for row in rows}
+    result: dict[tuple[UUID, str], int] = {}
+
+    limits = await sqlite_limits(session)
+    for chunk in batched(sorted(keys), limits.calc_chunk_size(2)):
+        lookup = select(SERIES.c.run_id, SERIES.c.name, SERIES.c.id).where(
+            tuple_(SERIES.c.run_id, SERIES.c.name).in_(chunk)
+        )
+        for row in await session.execute(lookup):
+            result[row.run_id, row.name] = row.id
+
+        missing = [key for key in chunk if key not in result]
+        if not missing:
+            continue
+
+        await session.execute(
+            sqlite_insert(SERIES).on_conflict_do_nothing(
+                index_elements=[SERIES.c.run_id, SERIES.c.name]
+            ),
+            [{"run_id": run_id, "name": name} for run_id, name in missing],
+        )
+
+        for row in await session.execute(lookup):
+            result[row.run_id, row.name] = row.id
+
+    if len(result) != len(keys):
+        raise RuntimeError("Unable to resolve every metric series")
+
+    return result
+
+
 async def insert_metric_rows(
-    session: AsyncSession, rows: list[dict[str, object]]
+    session: AsyncSession, rows: list[MetricRow]
 ) -> list[MetricFloatResponse]:
-    result = await session.execute(insert(METRICS).returning(*METRICS.c), rows)
-    return [MetricFloatResponse.model_validate(row) for row in result.mappings()]
+    # Called inside a transaction. Function never commits, if transaction fails
+    # this also should fail
+    if not rows:
+        return []
+
+    series_ids = await resolve_series(session, rows)
+    identities = {series_id: key for key, series_id in series_ids.items()}
+    points: list[MetricFloatDict] = []
+
+    for row in rows:
+        key = (row["run_id"], row["name"])
+        points.append(
+            {
+                "series_id": series_ids[key],
+                "step": row["step"],
+                "value": row["value"],
+                "nonfinite": row["nonfinite"],
+                "recorded_at": row["recorded_at"],
+            }
+        )
+
+    result = await session.execute(insert(METRICS).returning(*METRICS.c), points)
+
+    summaries = CatalogBatch()
+    records: list[MetricFloatResponse] = []
+    for point in result.mappings():
+        series_id = point["series_id"]
+        run_id, name = identities[series_id]
+        record = MetricFloatResponse.model_validate(
+            {
+                "id": point["id"],
+                "run_id": run_id,
+                "name": name,
+                "step": point["step"],
+                "value": point["value"],
+                "nonfinite": point["nonfinite"],
+                "recorded_at": point["recorded_at"],
+            }
+        )
+        summaries.add(series_id, record)
+        records.append(record)
+
+    await summaries.flush(session, CATALOG)
+    return records
 
 
 async def persist_metrics(
@@ -75,7 +180,7 @@ async def persist_metrics(
             session, [batch.receipt for batch in batches], require_open_run=True
         )
 
-        rows: list[dict[str, object]] = []
+        rows: list[MetricRow] = []
 
         for batch, outcome in zip(batches, outcomes, strict=True):
             if outcome != "committed":
