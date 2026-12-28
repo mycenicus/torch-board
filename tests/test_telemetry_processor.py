@@ -5,12 +5,21 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from board.api.schemas import MetricFloatRequest, RunMetricsRequest
-from board.db.database import TelemetryBase
-from board.db.models import Experiment, MetricFloat, Run
+from board.db.database import DBLimits, TelemetryBase, sqlite_limits
+from board.db.idempotency import make_receipt
+from board.db.models import (
+    Experiment,
+    IngestionReceipt,
+    MetricCatalog,
+    MetricFloat,
+    MetricSeries,
+    Run,
+)
+from board.db.writer import MetricWrite, insert_metric_rows, persist_metrics
 from board.telemetry.processor import (
     RunStatusConflictError,
     UnknownRunError,
@@ -108,8 +117,18 @@ async def test_persists_multiple_metrics(
     await process_telemetry_message(message, test_session_factory)
 
     async with test_session_factory() as session:
-        stmt = await session.scalars(select(MetricFloat).order_by(MetricFloat.id))
-        metrics = stmt.all()
+        metrics = (
+            await session.execute(
+                select(
+                    MetricSeries.name,
+                    MetricSeries.run_id,
+                    MetricFloat.value,
+                    MetricFloat.step,
+                )
+                .join_from(MetricFloat, MetricSeries)
+                .order_by(MetricFloat.id)
+            )
+        ).all()
 
         assert len(metrics) == 2
         assert metrics[0].name == "loss"
@@ -162,7 +181,11 @@ async def test_unknown_run_is_not_persisted(
         await process_telemetry_message(message, test_session_factory)
 
     async with test_session_factory() as session:
-        metrics = (await session.scalars(select(MetricFloat))).all()
+        metrics = (
+            await session.execute(
+                select(MetricSeries.run_id).select_from(MetricFloat).join(MetricSeries)
+            )
+        ).all()
         assert metrics == []
 
 
@@ -192,11 +215,30 @@ async def test_metrics_are_associated_with_correct_run(
     await process_telemetry_message(message, test_session_factory)
 
     async with test_session_factory() as session:
-        metrics = (await session.scalars(select(MetricFloat))).all()
+        metrics = (
+            await session.execute(
+                select(MetricSeries.run_id).select_from(MetricFloat).join(MetricSeries)
+            )
+        ).all()
 
         assert len(metrics) == 2
         assert all(metric.run_id == run2_id for metric in metrics)
         assert all(metric.run_id != run1_id for metric in metrics)
+
+    await process_telemetry_message(
+        make_message_metrics_batch(run1_id), test_session_factory
+    )
+    async with test_session_factory() as session:
+        summaries = await session.execute(
+            select(
+                MetricSeries.run_id, MetricSeries.name, MetricCatalog.point_count
+            ).join_from(MetricCatalog, MetricSeries)
+        )
+        assert set(summaries.all()) == {
+            (run_id, name, 1)
+            for run_id in (run1_id, run2_id)
+            for name in ("loss", "lr")
+        }
 
 
 @pytest.mark.anyio
@@ -341,7 +383,7 @@ async def test_failed_flush_rolls_back_prior_rows_and_later_flush_commits(
         await session.execute(
             text(
                 "CREATE TRIGGER fail_metric_write BEFORE INSERT ON metric "
-                "WHEN NEW.name = 'fail-write' BEGIN SELECT RAISE(ABORT, 'failed'); END"
+                "WHEN (SELECT name FROM metric_series WHERE id = NEW.series_id) = 'fail-write' BEGIN SELECT RAISE(ABORT, 'failed'); END"
             )
         )
 
@@ -411,3 +453,136 @@ async def test_status_event_is_a_commit_boundary_for_metrics(
         (11, "running"),
         (11, "running"),
     ]
+
+
+def catalog_write(run_id: UUID, step: int, value: float) -> MetricWrite:
+    payload = RunMetricsRequest(
+        step=step, metrics=[MetricFloatRequest(name="loss", value=value)]
+    )
+    return MetricWrite(
+        make_receipt(run_id, "metrics", uuid4(), payload.model_dump()),
+        payload,
+        datetime.now(UTC),
+    )
+
+
+@pytest.mark.anyio
+async def test_catalog_tracks_step_then_id_and_retries(
+    test_session_factory: async_sessionmaker[AsyncSession], existing_run: Run
+):
+    factory = test_session_factory
+    first, late, correction, replacement = [
+        catalog_write(existing_run.id, step, value)
+        for step, value in [(100, 0.82), (97, 0.61), (100, float("inf")), (100, 0.95)]
+    ]
+    _, points = await persist_metrics(factory, [first, late])
+    async with factory() as session:
+        summary = (await session.scalars(select(MetricCatalog))).one()
+        assert summary.latest_id == points[0].id < points[1].id
+        assert summary.first_step == 97
+        assert summary.point_count == 2
+
+    _, changed = await persist_metrics(factory, [correction])
+    async with factory() as session:
+        summary = (await session.scalars(select(MetricCatalog))).one()
+        assert summary.latest_id == changed[0].id
+        assert summary.latest_value is None
+        assert summary.latest_nonfinite == 2
+
+    _, winner = await persist_metrics(factory, [replacement])
+    delayed = catalog_write(existing_run.id, 90, float("nan"))
+    _, tail = await persist_metrics(factory, [delayed])
+    _, replay = await persist_metrics(factory, [delayed])
+    assert replay == []
+    async with factory() as session:
+        summary = (await session.scalars(select(MetricCatalog))).one()
+        assert summary.latest_id == winner[0].id < tail[0].id
+        assert summary.latest_step == 100
+        assert summary.latest_value == pytest.approx(0.95)
+        assert summary.latest_nonfinite == 0
+        assert summary.point_count == 5
+        assert summary.nonfinite_count == 2
+        assert summary.first_step == 90
+        assert (
+            await session.scalar(select(func.count()).select_from(IngestionReceipt))
+            == 5
+        )
+
+
+@pytest.mark.anyio
+async def test_failure_after_catalog_flush_is_atomic(
+    test_session_factory: async_sessionmaker[AsyncSession], existing_run: Run
+):
+    batch = catalog_write(existing_run.id, 1, 0.25)
+
+    async def fail(session, rows):
+        await insert_metric_rows(session, rows)
+        assert (
+            await session.scalar(select(func.count()).select_from(MetricCatalog)) == 1
+        )
+        raise RuntimeError("after summary")
+
+    with pytest.raises(RuntimeError, match="after summary"):
+        await persist_metrics(test_session_factory, [batch], insert_rows=fail)
+
+    async with test_session_factory() as session:
+        for model in (MetricSeries, MetricFloat, MetricCatalog, IngestionReceipt):
+            assert await session.scalar(select(func.count()).select_from(model)) == 0
+
+    outcomes, records = await persist_metrics(test_session_factory, [batch])
+    assert outcomes == ["committed"]
+    assert len(records) == 1
+
+
+@pytest.mark.anyio
+async def test_series_resolution_chunks_new_and_existing_names(
+    test_session_factory: async_sessionmaker[AsyncSession], existing_run: Run
+):
+    async with test_session_factory.begin() as session:
+        detected = await sqlite_limits(session)
+        assert detected is await sqlite_limits(session)
+        assert detected.max_vars > 0
+        connection = await session.connection()
+        bind_counts: list[int] = []
+
+        def capture_lookup(conn, cursor, statement, parameters, context, many):
+            if "FROM metric_series" in statement and " IN (" in statement:
+                bind_counts.append(len(parameters))
+
+        event.listen(
+            connection.sync_connection, "before_cursor_execute", capture_lookup
+        )
+        try:
+            connection.info["board.sqlite_limits"] = DBLimits(5)
+            assert (await sqlite_limits(session)).calc_chunk_size(2) == 2
+            names = ["a", "b", "c", "d", "e", "a"]
+            for step in (0, 1):
+                records = await insert_metric_rows(
+                    session,
+                    [
+                        {
+                            "run_id": existing_run.id,
+                            "name": name,
+                            "value": 0.1,
+                            "nonfinite": 0,
+                            "step": step,
+                            "recorded_at": datetime.now(UTC),
+                        }
+                        for name in names
+                    ],
+                )
+                assert sorted(record.name for record in records) == sorted(names)
+            assert (
+                await session.scalar(select(func.count()).select_from(MetricSeries))
+                == 5
+            )
+            assert (
+                await session.scalar(select(func.sum(MetricCatalog.point_count))) == 12
+            )
+        finally:
+            event.remove(
+                connection.sync_connection, "before_cursor_execute", capture_lookup
+            )
+            connection.info["board.sqlite_limits"] = detected
+        # Three chunks, each reread after discovering a new key, then three existing-series lookups.
+        assert bind_counts == [4, 4, 4, 4, 2, 2, 4, 4, 2]
