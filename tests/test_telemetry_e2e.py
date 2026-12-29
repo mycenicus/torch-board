@@ -1585,22 +1585,129 @@ async def test_three_large_envelopes_split_at_transaction_limit(
     requests = [
         PendingMetrics(
             run_id,
-            RunMetricsRequest.model_validate({"step":step,"metrics": points}),
+            RunMetricsRequest.model_validate({"step": step, "metrics": points}),
             datetime.now(UTC),
             asyncio.get_running_loop().create_future(),
             uuid4(),
         )
         for step in range(3)
     ]
-    event.listen(engine.sync_engine,"commit", committed)
+    event.listen(engine.sync_engine, "commit", committed)
     try:
-        await processor.process_telemetry_messages(requests, session_factory=test_session_factory)
+        await processor.process_telemetry_messages(
+            requests, session_factory=test_session_factory
+        )
     finally:
-        event.remove(engine.sync_engine,"commit", committed)
+        event.remove(engine.sync_engine, "commit", committed)
     assert commits == 2
     assert [item.result.result() for item in requests] == ["committed"] * 3
     async with test_session_factory() as session:
         counts = await session.execute(
-            select(MetricFloat.step,func.count()).group_by(MetricFloat.step).order_by(MetricFloat.step)
+            select(MetricFloat.step, func.count())
+            .group_by(MetricFloat.step)
+            .order_by(MetricFloat.step)
         )
-        assert counts.all() == [(0,4096),(1,4096),(2,4096)]
+        assert counts.all() == [(0, 4096), (1, 4096), (2, 4096)]
+
+
+@pytest.mark.anyio
+async def test_series_catalog_missing_and_empty_run(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    missing = await client.get(f"/api/v1/runs/{uuid4()}/series")
+    assert missing.status_code == 404
+
+    run_id = await create_run(test_session_factory)
+    response = await client.get(f"/api/v1/runs/{run_id}/series")
+    assert response.status_code == 200
+    assert response.json() == {
+        "run_id": str(run_id),
+        "snapshot_id": 0,
+        "series": [],
+    }
+
+
+@pytest.mark.anyio
+async def test_late_point_advances_snapshot_without_changing_tile(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    run_id = await create_run(test_session_factory)
+    other_id = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{run_id}"
+
+    async def catalog():
+        response = await client.get(f"{base}/series")
+        assert response.status_code == 200
+        return response.json()
+
+    first = await post_metrics(client, f"{base}/metrics", metric_body(100, value=0.82))
+    assert first.status_code == 201
+    before = await catalog()
+    first_id = before["snapshot_id"]
+    winner = before["series"][0]
+    assert winner["latest_id"] == first_id
+
+    # IDs are shared across runs. A gap is legitimate.
+    other_url = f"/api/v1/runs/{other_id}/metrics"
+    assert (await post_metrics(client, other_url, metric_body(500))).status_code == 201
+    assert await catalog() == before
+
+    key = uuid4()
+    late = metric_body(97, value="nan")
+    assert (await post_metrics(client, f"{base}/metrics", late, key)).status_code == 201
+    retry = await post_metrics(client, f"{base}/metrics", late, key)
+    assert retry.json()["duplicate"] is True
+
+    after = await catalog()
+    page = (await client.get(f"{base}/metrics", params={"after_id": first_id})).json()
+    assert len(page) == 1
+    assert after["snapshot_id"] == page[0]["id"] > first_id
+    assert after["series"] == [
+        {
+            **winner,
+            "first_step": 97,
+            "point_count": 2,
+            "nonfinite_count": 1,
+        }
+    ]
+
+    # A same-step correction wins by ID, including its nonfinite code.
+    correction = await post_metrics(
+        client, f"{base}/metrics", metric_body(100, value="-inf")
+    )
+    assert correction.status_code == 201
+    corrected = await catalog()
+    tile = corrected["series"][0]
+    assert tile["latest_step"] == 100
+    assert tile["latest_id"] == corrected["snapshot_id"]
+    assert tile["latest_value"] is None
+    assert tile["latest_nonfinite"] == 3
+    assert tile["point_count"] == 3
+    assert tile["nonfinite_count"] == 2
+
+
+@pytest.mark.anyio
+async def test_catalog_uses_one_select(
+    test_session_factory: async_sessionmaker[AsyncSession],
+):
+    from board.db.catalog import read_run_catalog
+
+    run_id = await create_run(test_session_factory)
+    async with test_session_factory() as session:
+        connection = await session.connection()
+        statements: list[str] = []
+
+        def capture(_conn, _cursor, sql, _params, _context, _many):
+            if sql.lstrip().upper().startswith(("SELECT", "WITH")):
+                statements.append(sql)
+
+        event.listen(connection.sync_connection, "before_cursor_execute", capture)
+        try:
+            result = await read_run_catalog(session, run_id)
+        finally:
+            event.remove(connection.sync_connection, "before_cursor_execute", capture)
+
+    assert result is not None
+    assert len(statements) == 1
