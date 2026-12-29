@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -8,7 +8,12 @@ import pytest
 from sqlalchemy import event, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from board.api.schemas import MetricFloatRequest, RunMetricsRequest
+from board.api.schemas import (
+    MetricFloatRequest,
+    MetricFloatResponse,
+    RunMetricsRequest,
+    RunResponse,
+)
 from board.db.database import DBLimits, TelemetryBase, sqlite_limits
 from board.db.idempotency import make_receipt
 from board.db.models import (
@@ -150,16 +155,20 @@ async def test_publishes_metrics_only_after_they_are_committed(
     published_ids: list[int] = []
 
     class VerifyingConnectionManager:
-        async def publish_metric(self, run_id: UUID, metric: dict[str, object]) -> None:
-            assert run_id == existing_run.id
-            metric_id = metric["id"]
-            assert isinstance(metric_id, int)
+        async def publish_metric_batch(
+            self, run_id: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool
+        ) -> None:
+            assert last
+            for metric in metrics:
+                assert run_id == existing_run.id
+                metric_id = metric.id
+                assert isinstance(metric_id, int)
 
-            async with test_session_factory() as session:
-                stored_metric = await session.get(MetricFloat, metric_id)
+                async with test_session_factory() as session:
+                    stored_metric = await session.get(MetricFloat, metric_id)
 
-            assert stored_metric is not None
-            published_ids.append(metric_id)
+                assert stored_metric is not None
+                published_ids.append(metric_id)
 
     await process_telemetry_message(
         message,
@@ -411,16 +420,18 @@ async def test_status_event_is_a_commit_boundary_for_metrics(
     seen: list[tuple[object, str]] = []
 
     class VerifyingConnectionManager:
-        async def publish_metric(self, run_id: UUID, metric: dict[str, object]) -> None:
-            async with test_session_factory() as reader:
-                run = await reader.get(Run, run_id)
-                assert run is not None
-                seen.append((metric["step"], run.status))
-
-        async def publish_run_status(
-            self, _run_id: UUID, run: dict[str, object]
+        async def publish_metric_batch(
+            self, run_id: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool
         ) -> None:
-            seen.append(("status", str(run["status"])))
+            assert last
+            for metric in metrics:
+                async with test_session_factory() as reader:
+                    run = await reader.get(Run, run_id)
+                    assert run is not None
+                    seen.append((metric.step, run.status))
+
+        async def publish_run_status(self, _run_id: UUID, run: RunResponse) -> None:
+            seen.append(("status", run.status))
 
     run_id = existing_run.id
     first = make_message_metrics_batch(run_id)

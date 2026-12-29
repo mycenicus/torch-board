@@ -1,4 +1,5 @@
 import asyncio
+import json
 from typing import override
 from uuid import uuid4
 
@@ -27,10 +28,10 @@ class FakeWebSocket:
     async def accept(self) -> None:
         pass
 
-    async def send_json(self, message: dict[str, object]) -> None:
+    async def send_text(self, payload: str) -> None:
         if self.send_error is not None:
             raise self.send_error
-        self.sent.append(message)
+        self.sent.append(json.loads(payload))
         await self.send_gate.wait()
 
     async def close(self, code: int, reason: str | None = None) -> None:
@@ -237,5 +238,55 @@ def test_connect_is_rejected_after_close_all() -> None:
         assert client is None
         assert not websocket.accept_started.is_set()
         assert not manager._clients
+
+    asyncio.run(scenario())
+
+
+def test_batch_frames_preserve_order_and_flush_only_at_the_end():
+    from datetime import UTC, datetime
+    from typing import cast
+
+    from fastapi import WebSocket
+
+    from board.api.schemas import MetricFloatResponse
+    from board.telemetry.processor import _publish_metrics
+
+    async def scenario() -> None:
+        manager = WebSocketsManager()
+        run_id = uuid4()
+        socket = FakeWebSocket()
+        client = await manager.connect(run_id, cast(WebSocket, socket), batched=True)
+        assert client is not None
+        try:
+            points = [
+                MetricFloatResponse(
+                    id=i,
+                    run_id=run_id,
+                    name="loss",
+                    value=0.5,
+                    nonfinite=0,
+                    step=i,
+                    recorded_at=datetime.now(UTC),
+                )
+                for i in range(1, 514)
+            ]
+            await _publish_metrics(manager, points)
+            async with asyncio.timeout(2):
+                while len(socket.sent) < 3:
+                    await asyncio.sleep(0.001)
+            assert socket.sent == [
+                {
+                    "type": "metric_batch",
+                    "run_id": str(run_id),
+                    "through_id": end,
+                    "last": end == 513,
+                    "metrics": [
+                        point.model_dump(mode="json") for point in points[start:end]
+                    ],
+                }
+                for start, end in [(0, 256), (256, 512), (512, 513)]
+            ]
+        finally:
+            await manager.close_all()
 
     asyncio.run(scenario())

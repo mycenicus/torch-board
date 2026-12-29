@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from board import main
-from board.api.schemas import MetricFloatResponse, RunMetricsRequest
+from board.api.schemas import MetricFloatResponse, RunMetricsRequest, RunResponse
 from board.db.database import TelemetryBase, configure_sqlite_engine_runtime, get_db
 from board.db.models import (
     Experiment,
@@ -241,7 +241,7 @@ async def test_websocket_accepts_existing_run_and_unregisters_on_disconnect(
         async def receive_text(self) -> str:
             raise WebSocketDisconnect(code=1000)
 
-        async def send_json(self, message: dict[str, object]) -> None:
+        async def send_text(self, payload: str) -> None:
             pass
 
         async def close(self, code: int = 1000, reason: str | None = None) -> None:
@@ -697,7 +697,12 @@ async def test_direct_post_and_live_update_follow_commit(
         await release.wait()
         return await original_persist(session_factory, batch)
 
-    async def check_publish(published_run: UUID, metric: dict[str, object]) -> None:
+    async def check_publish(
+        published_run: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool
+    ) -> None:
+        assert last
+        (point,) = metrics
+        metric = point.model_dump(mode="json")
         assert published_run == run_id
         history = await client.get(url)
         assert metric in history.json()
@@ -705,7 +710,7 @@ async def test_direct_post_and_live_update_follow_commit(
         published.set()
 
     monkeypatch.setattr(processor, "persist_metrics", blocked_persist)
-    monkeypatch.setattr(sockets, "publish_metric", check_publish)
+    monkeypatch.setattr(sockets, "publish_metric_batch", check_publish)
 
     async with asyncio.timeout(3):
         async with asyncio.TaskGroup() as tasks:
@@ -736,10 +741,15 @@ async def test_failed_core_flush_rolls_back_and_writer_recovers(
     monkeypatch.setattr(worker, "batch_size", 2)
     live_rows: list[dict[str, object]] = []
 
-    async def capture_publish(_run: UUID, metric: dict[str, object]) -> None:
+    async def capture_publish(
+        _run: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool
+    ) -> None:
+        assert last
+        (point,) = metrics
+        metric = point.model_dump(mode="json")
         live_rows.append(metric)
 
-    monkeypatch.setattr(sockets, "publish_metric", capture_publish)
+    monkeypatch.setattr(sockets, "publish_metric_batch", capture_publish)
     async with test_session_factory.begin() as session:
         await session.execute(
             text(
@@ -820,13 +830,18 @@ async def test_response_validation_failure_rolls_back_metrics(
     published: list[dict[str, object]] = []
     validate = MetricFloatResponse.model_validate
 
-    async def capture_publish(_run: UUID, metric: dict[str, object]) -> None:
+    async def capture_publish(
+        _run: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool
+    ) -> None:
+        assert last
+        (point,) = metrics
+        metric = point.model_dump(mode="json")
         published.append(metric)
 
     def fail_validation(_row: object):
         return validate({})
 
-    monkeypatch.setattr(sockets, "publish_metric", capture_publish)
+    monkeypatch.setattr(sockets, "publish_metric_batch", capture_publish)
     with monkeypatch.context() as context:
         context.setattr(MetricFloatResponse, "model_validate", fail_validation)
         response = await post_metrics(client, url, json=metric_body(1))
@@ -990,7 +1005,8 @@ async def test_websocket_receives_only_committed_metrics_and_status(
         async def close(self, **_kwargs):
             pass
 
-        async def send_json(self, message):
+        async def send_text(self, payload: str):
+            message = json.loads(payload)
             # This runs in the actual subscriber sender task.
             if message["type"] == "metric_update":
                 async with test_session_factory() as session:
@@ -1172,8 +1188,8 @@ async def test_committed_running_status_can_be_retried_after_terminal_status(
     url = "/api/v1/telemetry"
     published: list[str] = []
 
-    async def publish_status(_run_id: UUID, record: dict[str, object]) -> None:
-        published.append(str(record["status"]))
+    async def publish_status(_run_id: UUID, record: RunResponse) -> None:
+        published.append(record.status)
 
     monkeypatch.setattr(
         main.app.state.ws_connection_manager, "publish_run_status", publish_status
