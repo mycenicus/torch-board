@@ -33,7 +33,9 @@ from board.api.schemas import (
     RunMetricsRequest,
     RunRequest,
     RunResponse,
+    RunSeriesCatalog,
 )
+from board.db.catalog import read_run_catalog
 from board.db.database import (
     IS_IN_MEMORY_DB,
     AsyncSessionLocal,
@@ -392,6 +394,14 @@ async def get_run_metrics(
 
     result = await session.execute(statement)
     return [MetricFloatResponse.model_validate(row) for row in result.mappings()]
+
+
+@app.get("/api/v1/runs/{run_id}/series", response_model=RunSeriesCatalog)
+async def get_run_series(run_id: UUID, session: SessionDep) -> RunSeriesCatalog:
+    catalog = await read_run_catalog(session, run_id)
+    if catalog is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found")
+    return catalog
 
 
 @app.websocket("/ws/runs/{run_id}")

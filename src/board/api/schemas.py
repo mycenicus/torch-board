@@ -113,3 +113,25 @@ class MetricFloatResponse(StrictModel):
     nonfinite: Literal[0, 1, 2, 3]
     step: int
     recorded_at: datetime
+
+
+class MetricSeriesSummary(StrictModel):
+    series_id: int
+    name: str
+    point_count: int
+    nonfinite_count: int
+    first_step: int
+    latest_id: int
+    latest_step: int
+    latest_value: float | None
+    latest_nonfinite: Literal[0, 1, 2, 3]
+
+
+class RunSeriesCatalog(StrictModel):
+    """
+    Response for GET /api/v1/runs/{run_id}/series
+    """
+
+    run_id: UUID
+    snapshot_id: int = Field(ge=0)
+    series: list[MetricSeriesSummary]
