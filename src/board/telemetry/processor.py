@@ -20,6 +20,8 @@ import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC
+from itertools import batched
+from uuid import UUID
 
 from pydantic import ValidationError
 from sqlalchemy.exc import DBAPIError
@@ -36,7 +38,7 @@ from board.db.idempotency import (
 )
 from board.db.models import IngestionReceipt, Run
 from board.db.writer import MetricWrite, persist_metrics
-from board.telemetry.connections import WebSocketsManager
+from board.telemetry.connections import MAX_POINTS_PER_MESSAGE, WebSocketsManager
 from board.telemetry.protocol import TelemetryMessage
 from board.telemetry.schemas import (
     MetricBatch,
@@ -269,14 +271,29 @@ async def _publish_metrics(
     sockets: WebSocketsManager | None,
     records: list[MetricFloatResponse],
 ) -> None:
-    if sockets is not None:
-        for record in records:
-            try:
-                await sockets.publish_metric(
-                    record.run_id, record.model_dump(mode="json")
+    if sockets is None or not records:
+        return
+
+    by_run: dict[UUID, list[MetricFloatResponse]] = {}
+    for record in records:
+        by_run.setdefault(record.run_id, []).append(record)
+
+    for run_id, points in by_run.items():
+        try:
+            for chunk in batched(points, MAX_POINTS_PER_MESSAGE):
+                await sockets.publish_metric_batch(
+                    run_id,
+                    chunk,
+                    last=chunk[-1].id == points[-1].id,
                 )
-            except Exception:
-                logger.exception("Could not publish committed metric %s", record.id)
+        except Exception:
+            logger.exception(
+                "Metric publication failed for run %s, IDs %d through %d",
+                run_id,
+                points[0].id,
+                points[-1].id,
+            )
+            sockets.require_metric_recovery(run_id)
 
 
 async def _publish_status(
@@ -284,7 +301,7 @@ async def _publish_status(
 ) -> None:
     if sockets is not None and record is not None:
         try:
-            await sockets.publish_run_status(record.id, record.model_dump(mode="json"))
+            await sockets.publish_run_status(record.id, record)
         except Exception:
             logger.exception("Could not publish committed status for %s", record.id)
 

@@ -406,7 +406,10 @@ async def get_run_series(run_id: UUID, session: SessionDep) -> RunSeriesCatalog:
 
 @app.websocket("/ws/runs/{run_id}")
 async def run_metrics_websocket(
-    websocket: WebSocket, run_id: UUID, session: SessionDep
+    websocket: WebSocket,
+    run_id: UUID,
+    session: SessionDep,
+    batch: Annotated[bool, Query] = False,
 ) -> None:
     # db session waits until endpoint closes, but websocket can exist all application lifespan
     run_exists = await session.get(Run, run_id) is not None
@@ -417,7 +420,7 @@ async def run_metrics_websocket(
         return
 
     manager: WebSocketsManager = websocket.app.state.ws_connection_manager
-    client = await manager.connect(run_id, websocket)
+    client = await manager.connect(run_id, websocket, batched=batch)
     if client is None:
         return
 

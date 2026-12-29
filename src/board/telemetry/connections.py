@@ -11,23 +11,58 @@ down is another task so that client has a chance to drain it's queue before clos
 import asyncio
 import logging
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from typing import Literal, TypedDict
 from uuid import UUID
 
 from fastapi import WebSocket, WebSocketDisconnect
+from pydantic_core import to_json
+
+from board.api.schemas import MetricFloatResponse, RunResponse
 
 logger = logging.getLogger(__name__)
 CLIENT_QUEUE_SIZE = 256
+MAX_POINTS_PER_MESSAGE = 256
+BATCH_QUEUE_SIZE = 64
+
+
+class MetricUpdate(TypedDict):
+    type: Literal["metric_update"]
+    run_id: str
+    metric: MetricFloatResponse
+
+
+class MetricBatchUpdate(TypedDict):
+    type: Literal["metric_batch"]
+    run_id: str
+    through_id: int
+    last: bool
+    metrics: Sequence[MetricFloatResponse]
+
+
+class RunStatusUpdate(TypedDict):
+    type: Literal["run_status_update"]
+    run_id: str
+    run: RunResponse
+
+
+WebSocketMessage = MetricUpdate | MetricBatchUpdate | RunStatusUpdate
+
+
+def encode_ws_message(message: WebSocketMessage) -> str:
+    return to_json(message, inf_nan_mode="null").decode("utf-8")
 
 
 @dataclass(eq=False)
 class WebSocketClient:
     websocket: WebSocket
-    queue: asyncio.Queue[dict[str, object]] = field(
+    queue: asyncio.Queue[str] = field(
         default_factory=lambda: asyncio.Queue(maxsize=CLIENT_QUEUE_SIZE)
     )
     sender_task: asyncio.Task[None] | None = None
     disconnect_scheduled: bool = False
+    batched: bool = False
 
 
 class WebSocketsManager:
@@ -56,7 +91,7 @@ class WebSocketsManager:
             logger.debug("WebSocket was already closed during rejection.")
 
     async def connect(
-        self, run_id: UUID, websocket: WebSocket
+        self, run_id: UUID, websocket: WebSocket, *, batched: bool = False
     ) -> WebSocketClient | None:
         async with self._lifecycle_lock:
             if self._closing:
@@ -70,7 +105,13 @@ class WebSocketsManager:
                 logger.warning("Timed out accepting WebSocket for run %s", run_id)
                 return None
 
-            client = WebSocketClient(websocket=websocket)
+            client = WebSocketClient(
+                websocket=websocket,
+                batched=batched,
+                queue=asyncio.Queue(
+                    maxsize=BATCH_QUEUE_SIZE if batched else CLIENT_QUEUE_SIZE
+                ),
+            )
             self._clients[run_id].add(client)
             client.sender_task = asyncio.create_task(
                 self._send_loop(run_id, client),
@@ -82,9 +123,9 @@ class WebSocketsManager:
     async def _send_loop(self, run_id: UUID, client: WebSocketClient) -> None:
         try:
             while True:
-                message = await client.queue.get()
+                payload = await client.queue.get()
                 try:
-                    await client.websocket.send_json(message)
+                    await client.websocket.send_text(payload)
                 finally:
                     client.queue.task_done()
         except asyncio.CancelledError:
@@ -180,12 +221,26 @@ class WebSocketsManager:
     ) -> None:
         self._schedule_disconnect(run_id, client, close_code=close_code, reason=reason)
 
-    async def _publish(self, run_id: UUID, message: dict[str, object]) -> None:
+    async def _publish(
+        self, run_id: UUID, message: WebSocketMessage, *, batched: bool | None = None
+    ) -> None:
+        clients = tuple(self._clients.get(run_id, ()))
+        if not clients:
+            return
+
+        payload: str | None = None
+
         # If the queue fills, close the client so it can reconnect and
         # recover over HTTP
-        for client in tuple(self._clients.get(run_id, ())):
+        for client in clients:
+            if batched is not None and client.batched != batched:
+                continue
+
+            if payload is None:
+                payload = encode_ws_message(message)
+
             try:
-                client.queue.put_nowait(message)
+                client.queue.put_nowait(payload)
             except asyncio.QueueFull:
                 logger.warning(
                     "Disconnecting slow WebSocket client for run: %s", run_id
@@ -199,17 +254,69 @@ class WebSocketsManager:
 
         # put_nowait() doesn't suspend. Give sender tasks a chance to drain
         # their queues before the next metric is published.
-        await asyncio.sleep(0)
+        if payload is not None:
+            await asyncio.sleep(0)
 
-    async def publish_metric(self, run_id: UUID, metric: dict[str, object]) -> None:
+    async def publish_metric(self, run_id: UUID, metric: MetricFloatResponse) -> None:
+        message: MetricUpdate = {
+            "type": "metric_update",
+            "run_id": str(run_id),
+            "metric": metric,
+        }
+
         await self._publish(
-            run_id, {"type": "metric_update", "run_id": str(run_id), "metric": metric}
+            run_id,
+            message,
+            batched=False,
         )
 
-    async def publish_run_status(self, run_id: UUID, run: dict[str, object]) -> None:
-        await self._publish(
-            run_id, {"type": "run_status_update", "run_id": str(run_id), "run": run}
-        )
+    async def publish_metric_batch(
+        self, run_id: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool
+    ) -> None:
+        if not 1 <= len(metrics) <= MAX_POINTS_PER_MESSAGE:
+            raise ValueError("Invalid batch size")
+
+        previous = 0
+        for point in metrics:
+            if point.id <= previous or point.run_id != run_id:
+                raise ValueError("Expected one run in increasing observation order")
+            previous = point.id
+
+        clients = tuple(self._clients.get(run_id, ()))
+
+        if any(client.batched for client in clients):
+            await self._publish(
+                run_id,
+                MetricBatchUpdate(
+                    type="metric_batch",
+                    run_id=str(run_id),
+                    through_id=previous,
+                    last=last,
+                    metrics=metrics,
+                ),
+                batched=True,
+            )
+
+        if any(not client.batched for client in clients):
+            for point in metrics:
+                await self.publish_metric(run_id, point)
+
+    def require_metric_recovery(self, run_id: UUID) -> None:
+        for client in tuple(self._clients.get(run_id, ())):
+            self._schedule_disconnect(
+                run_id,
+                client,
+                close_code=1013,
+                reason="Metric delivery interrupted; reconnect to recover history",
+            )
+
+    async def publish_run_status(self, run_id: UUID, run: RunResponse) -> None:
+        message: RunStatusUpdate = {
+            "type": "run_status_update",
+            "run_id": str(run_id),
+            "run": run,
+        }
+        await self._publish(run_id, message)
 
     async def close_all(self) -> None:
         async with self._lifecycle_lock:
