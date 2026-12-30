@@ -61,6 +61,10 @@ async def read_history(
     if snapshot > MAX_SAFE:
         raise UnsafeChartInteger
 
+    owned_series = select(MetricSeries.id).where(
+        MetricSeries.run_id == run_id,
+        MetricSeries.id.in_(body.series_ids),
+    )
     stmt = (
         select(
             MetricFloat.series_id,
@@ -69,10 +73,8 @@ async def read_history(
             MetricFloat.value,
             MetricFloat.nonfinite,
         )
-        .join(MetricSeries, MetricSeries.id == MetricFloat.series_id)
         .where(
-            MetricSeries.run_id == run_id,
-            MetricFloat.series_id.in_(body.series_ids),
+            MetricFloat.series_id.in_(owned_series),
             MetricFloat.step.between(body.start_step, body.end_step),
             MetricFloat.id <= snapshot,
         )
