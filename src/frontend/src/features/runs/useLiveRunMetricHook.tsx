@@ -2,6 +2,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import type { UUID4 } from "../../api/client";
 import { getRunMetricsAfter, LIVE_METRIC_PAGE_SIZE, type MetricFloat } from "../../api/runs";
+import { parseLiveMessage } from "./liveMetricMessage";
 import { mergeMetricBatches } from "./metricCache";
 
 type LiveState = "connecting" | "recovering" | "live" | "reconnecting";
@@ -10,44 +11,6 @@ export const LIVE_METRIC_BATCH_MS = 100;
 
 function isDocumentHidden(): boolean {
   return document.visibilityState === "hidden";
-}
-
-interface MetricUpdate {
-  type: "metric_update";
-  run_id: string;
-  metric: MetricFloat;
-}
-
-function parseMetricUpdate(raw: string, expectedRunId: string): MetricFloat | null {
-  try {
-    const message: unknown = JSON.parse(raw);
-    if (typeof message !== "object" || message === null) return null;
-
-    const update = message as Partial<MetricUpdate>;
-    const metric = update.metric;
-
-    if (
-      update.type !== "metric_update" ||
-      update.run_id !== expectedRunId ||
-      typeof metric !== "object" ||
-      metric === null ||
-      !Number.isSafeInteger(metric.id) ||
-      typeof metric.run_id !== "string" ||
-      metric.run_id !== expectedRunId ||
-      typeof metric.name !== "string" ||
-      (metric.value === null
-        ? metric.nonfinite !== 1 && metric.nonfinite !== 2 && metric.nonfinite !== 3
-        : typeof metric.value !== "number" || !Number.isFinite(metric.value)) ||
-      !Number.isSafeInteger(metric.step) ||
-      typeof metric.recorded_at !== "string"
-    ) {
-      return null;
-    }
-
-    return metric;
-  } catch {
-    return null;
-  }
 }
 
 export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): LiveState {
@@ -103,10 +66,15 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       mergeBatch(batch);
     }
 
-    function queueLiveMetric(metric: MetricFloat) {
-      pendingLive.push(metric);
+    function queueLiveMetric(points: readonly MetricFloat[], last: boolean) {
+      pendingLive.push(...points);
 
-      if (!flushTimer) {
+      if (last) {
+        flushPendingLive();
+        return;
+      }
+
+      if (flushTimer === undefined) {
         flushTimer = setTimeout(flushPendingLive, LIVE_METRIC_BATCH_MS);
       }
     }
@@ -166,6 +134,8 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
 
       const url = new URL(`/ws/runs/${run_id}`, window.location.href);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+      url.searchParams.set("batch", "1");
+
       const currentSocket = new WebSocket(url);
       socket = currentSocket;
 
@@ -177,16 +147,27 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       };
 
       currentSocket.onmessage = (event) => {
-        if (socket !== currentSocket || currentSocket.readyState !== WebSocket.OPEN || typeof event.data !== "string")
-          return;
+        if (socket !== currentSocket || currentSocket.readyState !== WebSocket.OPEN) return;
 
         if (isDocumentHidden()) return;
 
-        const metric = parseMetricUpdate(event.data, run_id);
-        if (!metric) return;
+        const update = parseLiveMessage(typeof event.data === "string" ? event.data : "", run_id);
 
-        if (recovering) buffered.push(metric);
-        else queueLiveMetric(metric);
+        if (update.kind === "ignore") return;
+
+        if (update.kind === "recover") {
+          clearPendingLive();
+          abortRecovery();
+          currentSocket.close(4002, "Invalid metric batch; recover over HTTP");
+          return;
+        }
+
+        if (recovering) {
+          buffered.push(...update.metrics);
+          return;
+        }
+
+        queueLiveMetric(update.metrics, update.last);
       };
 
       currentSocket.onerror = () => currentSocket.close();
