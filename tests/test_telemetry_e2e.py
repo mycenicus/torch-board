@@ -1727,3 +1727,51 @@ async def test_catalog_uses_one_select(
 
     assert result is not None
     assert len(statements) == 1
+
+
+@pytest.mark.anyio
+async def test_flush_hint_delivers_committed_batches_over_negotiated_websocket(
+    client: AsyncClient, test_session_factory: async_sessionmaker[AsyncSession]
+):
+    run_id = await create_run(test_session_factory)
+    incoming = asyncio.Queue()
+    outgoing = asyncio.Queue()
+    scope = {
+        "type": "websocket",
+        "path": f"/ws/runs/{run_id}",
+        "query_string": b"batch=1",
+        "headers": [],
+        "scheme": "ws",
+        "subprotocols": [],
+    }
+    incoming.put_nowait({"type": "websocket.connect"})
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(main.app(scope, incoming.get, outgoing.put))
+        try:
+            assert (await outgoing.get())["type"] == "websocket.accept"
+            body = {
+                "step": 7,
+                "metrics": [{"name": f"m{i}", "value": float(i)} for i in range(513)],
+            }
+            envelope = await make_message(
+                run_id, "metrics.batch", body, datetime.now(UTC)
+            )
+            envelope["extensions"] = {"board.flush": True}
+            response = await client.post("/api/v1/telemetry", json=envelope)
+            assert response.status_code == 200
+            history = (
+                await client.get(f"/api/v1/runs/{run_id}/metrics?limit=513")
+            ).json()
+            assert len(history) == 513
+            for start, end in [(0, 256), (256, 512), (512, 513)]:
+                packet = await outgoing.get()
+                assert packet["type"] == "websocket.send"
+                assert json.loads(packet["text"]) == {
+                    "type": "metric_batch",
+                    "run_id": str(run_id),
+                    "metrics": history[start:end],
+                    "through_id": history[end - 1]["id"],
+                    "last": end == 513,
+                }
+        finally:
+            incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
