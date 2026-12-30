@@ -25,6 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from board.api.history import HistoryRequest, RunHistory
 from board.api.schemas import (
     ExperimentRequest,
     ExperimentResponse,
@@ -35,6 +36,7 @@ from board.api.schemas import (
     RunResponse,
     RunSeriesCatalog,
 )
+from board.db import history
 from board.db.cache import SeriesIdCache
 from board.db.catalog import read_run_catalog
 from board.db.database import (
@@ -404,6 +406,27 @@ async def get_run_series(run_id: UUID, session: SessionDep) -> RunSeriesCatalog:
     if catalog is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"Run {run_id} not found")
     return catalog
+
+
+@app.post("/api/v1/runs/{run_id}/series/history", response_model=RunHistory)
+async def get_run_series_history(
+    run_id: UUID, body: HistoryRequest, session: SessionDep
+) -> RunHistory:
+    try:
+        result = await history.read_history(session, run_id, body)
+    except history.WindowTooLarge as exc:
+        raise HTTPException(
+            status.HTTP_413_CONTENT_TOO_LARGE,
+            "Narrow the step range or request fewer series",
+        ) from exc
+    except history.UnsafeChartInteger as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Snapshot exceeds the safe JSON integer range"
+        ) from exc
+
+    if result is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Run or series not found")
+    return result
 
 
 @app.websocket("/ws/runs/{run_id}")
