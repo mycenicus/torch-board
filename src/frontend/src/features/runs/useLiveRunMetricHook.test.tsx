@@ -22,8 +22,14 @@ function metric(id: number, step = id, value = id / 10): MetricFloat {
   };
 }
 
-function metricUpdate(value: MetricFloat, envelopeRunId = runId): string {
-  return JSON.stringify({ type: "metric_update", run_id: envelopeRunId, metric: value });
+function frame(points: MetricFloat[], last: boolean): string {
+  return JSON.stringify({
+    type: "metric_batch",
+    run_id: runId,
+    metrics: points,
+    through_id: points.at(-1)?.id,
+    last,
+  });
 }
 
 function deferred<T>() {
@@ -89,8 +95,8 @@ describe("useLiveRunMetrics", () => {
     const setQueryData = vi.spyOn(queryClient, "setQueryData");
 
     act(() => {
-      socket.sendMessage(metricUpdate(update));
-      socket.sendMessage(metricUpdate(update));
+      socket.sendMessage(frame([update], false));
+      socket.sendMessage(frame([update], false));
     });
 
     await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([update]));
@@ -106,8 +112,8 @@ describe("useLiveRunMetrics", () => {
     const setQueryData = vi.spyOn(queryClient, "setQueryData");
 
     act(() => {
-      socket.sendMessage(metricUpdate(metric(1, 1, 0.1)));
-      socket.sendMessage(metricUpdate(metric(2, 2, 0.2)));
+      socket.sendMessage(frame([metric(1, 1, 0.1)], false));
+      socket.sendMessage(frame([metric(2, 2, 0.2)], false));
     });
 
     expect(queryClient.getQueryData(metricsKey)).toBeUndefined();
@@ -128,14 +134,14 @@ describe("useLiveRunMetrics", () => {
     act(() => firstSocket.open());
     await waitFor(() => expect(result.current).toBe("live"));
 
-    act(() => firstSocket.sendMessage(metricUpdate(metric(1, 1, 0.1))));
+    act(() => firstSocket.sendMessage(frame([metric(1, 1, 0.1)], false)));
     await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1)]));
 
     // Queue another record and hide before its batch timer fires. Keep the
     // document hidden through the batch deadline so the pending timer is
     // provably canceled rather than merely delayed until after recovery.
     vi.useFakeTimers();
-    act(() => firstSocket.sendMessage(metricUpdate(metric(2, 2, 0.2))));
+    act(() => firstSocket.sendMessage(frame([metric(2, 2, 0.2)], false)));
     setDocumentVisibility("hidden");
 
     expect(firstSocket.closeCalls).toBe(0);
@@ -155,7 +161,7 @@ describe("useLiveRunMetrics", () => {
     await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1, 1, 0.1), metric(2, 2, 0.2)]));
   });
 
-  it("accepts encoded metric gaps and rejects malformed or unrelated events", async () => {
+  it("accepts encoded metric gaps and ignores unrelated events", async () => {
     const { queryClient, result } = renderLiveHook();
     const socket = MockWebSocket.instances[0];
 
@@ -165,30 +171,8 @@ describe("useLiveRunMetrics", () => {
     const gap: MetricFloat = { ...metric(5), value: null, nonfinite: 1 };
 
     act(() => {
-      socket.sendMessage("{");
-      socket.sendMessage(
-        JSON.stringify({
-          type: "metric_update",
-          run_id: runId,
-          metric: { ...metric(1), value: null },
-        }),
-      );
-      socket.sendMessage(
-        JSON.stringify({
-          type: "metric_update",
-          run_id: runId,
-          metric: { ...metric(2), value: "0.2" },
-        }),
-      );
-      socket.sendMessage(metricUpdate(metric(3), parseUUID4("b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12")));
-      socket.sendMessage(
-        JSON.stringify({
-          type: "metric_update",
-          run_id: runId,
-          metric: { ...metric(4), run_id: parseUUID4("b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a12") },
-        }),
-      );
-      socket.sendMessage(metricUpdate(gap));
+      socket.sendMessage(JSON.stringify({ type: "run_status_update" }));
+      socket.sendMessage(frame([gap], true));
     });
 
     await waitFor(() => expect(queryClient.getQueryData(metricsKey)).toEqual([gap]));
@@ -211,8 +195,8 @@ describe("useLiveRunMetrics", () => {
     const bufferedHigh = metric(701, 701);
     const bufferedLow = metric(700, 700);
     act(() => {
-      firstSocket.sendMessage(metricUpdate(bufferedHigh));
-      firstSocket.sendMessage(metricUpdate(bufferedLow));
+      firstSocket.sendMessage(frame([bufferedHigh], false));
+      firstSocket.sendMessage(frame([bufferedLow], false));
     });
 
     await act(async () => {
@@ -251,7 +235,7 @@ describe("useLiveRunMetrics", () => {
 
     act(() => socket.open());
     await waitFor(() => expect(runsApi.getRunMetricsAfter).toHaveBeenCalledTimes(1));
-    act(() => socket.sendMessage(metricUpdate(liveRecord)));
+    act(() => socket.sendMessage(frame([liveRecord], false)));
 
     await act(async () => {
       recoveryPage.resolve([metric(12, 12, 0.5)]);
@@ -329,5 +313,99 @@ describe("useLiveRunMetrics", () => {
     });
 
     expect(MockWebSocket.instances).toHaveLength(1);
+  });
+
+  it.each([768, 4096])("merges %i observations immediately on the final chunk", async (count) => {
+    const { queryClient, result } = renderLiveHook();
+    const socket = MockWebSocket.instances[0];
+
+    expect(new URL(socket.url).searchParams.get("batch")).toBe("1");
+    act(() => socket.open());
+    await waitFor(() => expect(result.current).toBe("live"));
+
+    const points = Array.from({ length: count }, (_, i) => metric(i + 1, 42));
+    const setData = vi.spyOn(queryClient, "setQueryData");
+    vi.useFakeTimers();
+
+    act(() => {
+      for (let i = 0; i < count - 256; i += 256) {
+        socket.sendMessage(frame(points.slice(i, i + 256), false));
+      }
+    });
+    expect(setData).not.toHaveBeenCalled();
+
+    act(() => socket.sendMessage(frame(points.slice(-256), true)));
+    expect(setData).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryData(metricsKey)).toHaveLength(count);
+
+    act(() => vi.advanceTimersByTime(LIVE_METRIC_BATCH_MS));
+    expect(setData).toHaveBeenCalledTimes(1);
+  });
+
+  it("flushes a committed prefix if the final message is delayed", async () => {
+    const { queryClient, result } = renderLiveHook();
+    const socket = MockWebSocket.instances[0];
+
+    act(() => socket.open());
+    await waitFor(() => expect(result.current).toBe("live"));
+    vi.useFakeTimers();
+
+    act(() => socket.sendMessage(frame([metric(2)], false)));
+    act(() => vi.advanceTimersByTime(LIVE_METRIC_BATCH_MS));
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2)]);
+
+    act(() => socket.sendMessage(frame([metric(5)], true)));
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2), metric(5)]);
+  });
+
+  it.each(["disconnect", "bad final frame"])("recovers an unmerged prefix after %s", async (reason) => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const recovery = vi.mocked(runsApi.getRunMetricsAfter);
+    recovery
+      .mockReset()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([metric(2), metric(5), metric(9)]);
+
+    const { queryClient, result } = renderLiveHook();
+    const first = MockWebSocket.instances[0];
+
+    act(() => first.open());
+    await waitFor(() => expect(result.current).toBe("live"));
+    act(() => first.sendMessage(frame([metric(2)], true)));
+
+    vi.useFakeTimers();
+    act(() => {
+      first.sendMessage(frame([metric(5)], false));
+      if (reason === "disconnect") first.serverClose();
+      else first.sendMessage(frame([metric(9), metric(7)], true));
+    });
+    expect(first.readyState).toBe(WebSocket.CLOSED);
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2)]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1000);
+    });
+    const second = MockWebSocket.instances[1];
+    act(() => second.open());
+    await flushMicrotasks();
+
+    expect(recovery).toHaveBeenLastCalledWith(runId, 2, expect.any(AbortSignal));
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2), metric(5), metric(9)]);
+  });
+
+  it("does not merge live points ahead of an unfinished HTTP recovery", async () => {
+    const page = deferred<MetricFloat[]>();
+    vi.mocked(runsApi.getRunMetricsAfter).mockReturnValueOnce(page.promise);
+    const { queryClient, result } = renderLiveHook();
+    const socket = MockWebSocket.instances[0];
+
+    act(() => socket.open());
+    await waitFor(() => expect(result.current).toBe("recovering"));
+    act(() => socket.sendMessage(frame([metric(5), metric(7)], true)));
+    expect(queryClient.getQueryData(metricsKey)).toBeUndefined();
+
+    page.resolve([metric(1), metric(5)]);
+    await flushMicrotasks();
+
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1), metric(5), metric(7)]);
   });
 });

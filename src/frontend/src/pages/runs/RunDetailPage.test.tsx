@@ -147,7 +147,15 @@ describe("run detail route", () => {
     act(() => socket.open());
     expect(await screen.findByText("Live updates: live")).toBeInTheDocument();
     act(() => {
-      socket.sendMessage(JSON.stringify({ type: "metric_update", run_id: runId, metric: incomingMetric }));
+      socket.sendMessage(
+        JSON.stringify({
+          type: "metric_batch",
+          run_id: runId,
+          metrics: [incomingMetric],
+          through_id: incomingMetric.id,
+          last: true,
+        }),
+      );
     });
 
     await waitFor(() => expect(queryClient.getQueryData(cacheKey)).toEqual([incomingMetric]));
@@ -313,7 +321,15 @@ describe("run detail route", () => {
 
     // This update is still inside the 100 ms batch window when the run finishes.
     act(() => {
-      socket.sendMessage(JSON.stringify({ type: "metric_update", run_id: runId, metric: finalMetric }));
+      socket.sendMessage(
+        JSON.stringify({
+          type: "metric_batch",
+          run_id: runId,
+          metrics: [finalMetric],
+          through_id: finalMetric.id,
+          last: true,
+        }),
+      );
     });
 
     runResponse = jsonResponse({ ...run, status: "completed" });
