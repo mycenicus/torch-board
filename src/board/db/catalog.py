@@ -1,7 +1,7 @@
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Table, case, func, select, tuple_
+from sqlalchemy import ScalarSelect, Table, case, func, select, tuple_
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -69,10 +69,8 @@ class CatalogBatch:
         )
 
 
-async def read_run_catalog(
-    session: AsyncSession, run_id: UUID
-) -> RunSeriesCatalog | None:
-    series_tail = (
+def series_tail_id() -> ScalarSelect[int]:
+    return (
         select(MetricFloat.id)
         .where(MetricFloat.series_id == MetricSeries.id)
         .order_by(MetricFloat.id.desc())
@@ -81,13 +79,18 @@ async def read_run_catalog(
         .scalar_subquery()
     )
 
+
+async def read_run_catalog(
+    session: AsyncSession, run_id: UUID
+) -> RunSeriesCatalog | None:
+
     statement = (
         select(
             Run.id,
             MetricSeries.id,
             MetricSeries.name,
             MetricCatalog,
-            series_tail.label("tail_id"),
+            series_tail_id().label("tail_id"),
         )
         .select_from(Run)
         .outerjoin(MetricSeries, MetricSeries.run_id == Run.id)
