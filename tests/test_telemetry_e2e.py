@@ -39,7 +39,7 @@ from board.db.models import (
     MetricFloat,
     Run,
 )
-from board.db.writer import MetricWrite, persist_metrics
+from board.db.writer import MetricWrite, SeriesIdCache, persist_metrics
 from board.telemetry import processor
 from board.telemetry.connections import WebSocketsManager
 from board.telemetry.protocol import TelemetryMessage
@@ -691,11 +691,14 @@ async def test_direct_post_and_live_update_follow_commit(
     live_rows: list[dict[str, object]] = []
 
     async def blocked_persist(
-        session_factory: async_sessionmaker[AsyncSession], batch: Sequence[MetricWrite]
+        session_factory: async_sessionmaker[AsyncSession],
+        batch: Sequence[MetricWrite],
+        *,
+        series_cache: SeriesIdCache | None = None,
     ):
         entered.set()
         await release.wait()
-        return await original_persist(session_factory, batch)
+        return await original_persist(session_factory, batch, series_cache=series_cache)
 
     async def check_publish(
         published_run: UUID, metrics: Sequence[MetricFloatResponse], *, last: bool

@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import event, func, select, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from board.api.schemas import (
@@ -24,7 +25,12 @@ from board.db.models import (
     MetricSeries,
     Run,
 )
-from board.db.writer import MetricWrite, insert_metric_rows, persist_metrics
+from board.db.writer import (
+    MetricWrite,
+    SeriesIdCache,
+    insert_metric_rows,
+    persist_metrics,
+)
 from board.telemetry.processor import (
     RunStatusConflictError,
     UnknownRunError,
@@ -597,3 +603,64 @@ async def test_series_resolution_chunks_new_and_existing_names(
             connection.info["board.sqlite_limits"] = detected
         # Three chunks, each reread after discovering a new key, then three existing-series lookups.
         assert bind_counts == [4, 4, 4, 4, 2, 2, 4, 4, 2]
+
+
+def test_series_cache_is_run_scoped_and_evicts_the_least_recently_used_key():
+    cache = SeriesIdCache(capacity=2)
+    a, b = uuid4(), uuid4()
+    cache.remember_committed({(a, "loss"): 1, (b, "loss"): 2})
+    assert cache.get((a, "loss")) == 1
+    cache.remember_committed({(a, "lr"): 3})
+    assert cache.get((b, "loss")) is None
+    assert cache.get((a, "loss")) == 1
+    assert cache.get((a, "lr")) == 3
+
+
+@pytest.mark.anyio
+async def test_series_cache_only_remembers_commits_and_skips_warm_lookups(
+    test_session_factory: async_sessionmaker[AsyncSession], existing_run: Run
+):
+    cache = SeriesIdCache()
+    factory = test_session_factory
+    run_id = existing_run.id
+    batch = catalog_write(run_id, 1, 0.5)
+    async with factory.begin() as session:
+        await session.execute(
+            text(
+                "CREATE TRIGGER reject_point BEFORE INSERT ON metric BEGIN SELECT RAISE(ABORT, 'reject point'); END"
+            )
+        )
+    with pytest.raises(IntegrityError, match="reject point"):
+        await persist_metrics(factory, [batch], series_cache=cache)
+    assert cache.get((run_id, "loss")) is None
+
+    async with factory.begin() as session:
+        await session.execute(text("DROP TRIGGER reject_point"))
+        engine = (await session.connection()).engine.sync_engine
+    lookups = []
+
+    def trace(_conn, _cursor, statement, _params, _context, _many):
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "FROM metric_series" in statement
+        ):
+            lookups.append(statement)
+
+    event.listen(engine, "before_cursor_execute", trace)
+    try:
+        outcomes, first = await persist_metrics(factory, [batch], series_cache=cache)
+        assert outcomes == ["committed"]
+        assert lookups
+        lookups.clear()
+        assert cache.get((run_id, "loss")) is not None
+        _, second = await persist_metrics(
+            factory, [catalog_write(run_id, 2, 0.25)], series_cache=cache
+        )
+        assert not lookups
+        assert second[0].id > first[0].id
+        assert second[0].value == 0.25
+        async with factory() as session:
+            summary = await session.get(MetricCatalog, cache.get((run_id, "loss")))
+            assert summary is not None and summary.point_count == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", trace)

@@ -11,6 +11,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from board.api.schemas import MetricFloatResponse, RunMetricsRequest
+from board.db.cache import SeriesIdCache, SeriesKey
 from board.db.catalog import CatalogBatch
 from board.db.database import sqlite_limits
 from board.db.idempotency import (
@@ -76,15 +77,23 @@ def encode_metric_value(value: float) -> tuple[float | None, int]:
 
 
 async def resolve_series(
-    session: AsyncSession, rows: list[MetricRow]
-) -> dict[tuple[UUID, str], int]:
+    session: AsyncSession, rows: list[MetricRow], *, cache: SeriesIdCache | None = None
+) -> dict[SeriesKey, int]:
     # Called inside a transaction. Function never commits, if transaction fails
     # this also should fail
     keys = {(row["run_id"], row["name"]) for row in rows}
-    result: dict[tuple[UUID, str], int] = {}
+    result: dict[SeriesKey, int] = {}
+
+    if cache is not None:
+        for key in keys:
+            series_id = cache.get(key)
+            if series_id is not None:
+                result[key] = series_id
+        if len(result) == len(keys):
+            return result
 
     limits = await sqlite_limits(session)
-    for chunk in batched(sorted(keys), limits.calc_chunk_size(2)):
+    for chunk in batched(sorted(keys - result.keys()), limits.calc_chunk_size(2)):
         lookup = select(SERIES.c.run_id, SERIES.c.name, SERIES.c.id).where(
             tuple_(SERIES.c.run_id, SERIES.c.name).in_(chunk)
         )
@@ -112,14 +121,18 @@ async def resolve_series(
 
 
 async def insert_metric_rows(
-    session: AsyncSession, rows: list[MetricRow]
+    session: AsyncSession,
+    rows: list[MetricRow],
+    *,
+    series_ids: dict[SeriesKey, int] | None = None,
 ) -> list[MetricFloatResponse]:
     # Called inside a transaction. Function never commits, if transaction fails
     # this also should fail
     if not rows:
         return []
 
-    series_ids = await resolve_series(session, rows)
+    if series_ids is None:
+        series_ids = await resolve_series(session, rows)
     identities = {series_id: key for key, series_id in series_ids.items()}
     points: list[MetricFloatDict] = []
 
@@ -164,7 +177,8 @@ async def persist_metrics(
     session_factory: async_sessionmaker[AsyncSession],
     batches: Sequence[MetricWrite],
     *,
-    insert_rows: MetricRowWriter = insert_metric_rows,
+    insert_rows: MetricRowWriter | None = None,
+    series_cache: SeriesIdCache | None = None,
 ) -> tuple[list[TelemetryReceiptOutcome], list[MetricFloatResponse]]:
     """
     Insert validated sample batches in one transaction and return committed rows.
@@ -175,6 +189,7 @@ async def persist_metrics(
     and return the inserted records. This keeps receipts and observations
     atomic even when an alternative storage implementation is injected.
     """
+    resolved: dict[SeriesKey, int] = {}
     async with session_factory.begin() as session:
         outcomes = await claim_receipts(
             session, [batch.receipt for batch in batches], require_open_run=True
@@ -202,7 +217,15 @@ async def persist_metrics(
         records: list[MetricFloatResponse] = []
 
         if rows:
-            records = await insert_rows(session, rows)
+            if insert_rows is not None:
+                records = await insert_rows(session, rows)
+            else:
+                resolved = await resolve_series(session, rows, cache=series_cache)
+                records = await insert_metric_rows(session, rows, series_ids=resolved)
+
+    # Leaving begin() successfully includes the commit, which can itself fail.
+    if series_cache is not None:
+        series_cache.remember_committed(resolved)
 
     records.sort(key=lambda record: record.id)
     return outcomes, records

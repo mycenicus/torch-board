@@ -35,6 +35,7 @@ from board.api.schemas import (
     RunResponse,
     RunSeriesCatalog,
 )
+from board.db.cache import SeriesIdCache
 from board.db.catalog import read_run_catalog
 from board.db.database import (
     IS_IN_MEMORY_DB,
@@ -92,6 +93,7 @@ async def lifespan(app: FastAPI):
             process_telemetry_messages,
             session_factory=session_factory,
             ws_connection_manager=ws_connection_manager,
+            series_cache=SeriesIdCache(),
         ),
         max_queue_size=QUEUE_MAX_SIZE,
         batch_size=200,
