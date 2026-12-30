@@ -1778,3 +1778,252 @@ async def test_flush_hint_delivers_committed_batches_over_negotiated_websocket(
                 }
         finally:
             incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("pinned", [False, True])
+async def test_history_uses_two_selects_and_a_run_wide_cutoff(
+    client, test_session_factory, pinned
+):
+    from board.api.history import HistoryRequest
+    from board.db.history import read_history
+
+    run_id = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{run_id}"
+
+    for name in ["loss", "lr"]:
+        response = await post_metrics(client, f"{base}/metrics", metric_body(1, name))
+        assert response.status_code == 201
+
+    catalog = (await client.get(f"{base}/series")).json()
+    loss = next(s for s in catalog["series"] if s["name"] == "loss")
+    assert loss["latest_id"] < catalog["snapshot_id"]
+
+    body = HistoryRequest(
+        series_ids=[loss["series_id"]],
+        start_step=0,
+        end_step=2,
+        snapshot_id=catalog["snapshot_id"] if pinned else None,
+    )
+    statements = []
+
+    def capture(_conn, _cursor, sql, _params, _context, _many):
+        if sql.lstrip().upper().startswith(("SELECT", "WITH")):
+            statements.append(sql.lower())
+
+    async with test_session_factory() as session:
+        conn = (await session.connection()).sync_connection
+        event.listen(conn, "before_cursor_execute", capture)
+        try:
+            result = await read_history(session, run_id, body)
+        finally:
+            event.remove(conn, "before_cursor_execute", capture)
+
+    assert result is not None
+    assert result.snapshot_id == catalog["snapshot_id"]
+    assert result.series[0].ids == [loss["latest_id"]]
+    assert len(statements) == 2
+    assert "metric_series" in statements[0]
+    assert ("metric.id" in statements[0]) == (not pinned)
+    assert "metric.id" in statements[1]
+
+
+@pytest.mark.anyio
+async def test_history_columns_and_raw_cursor(client, test_session_factory):
+    run_id = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{run_id}"
+    url = f"{base}/series/history"
+
+    for step, name, value in [
+        (8, "loss", 0.8),
+        (3, "loss", 0.3),
+        (12, "lr", 0.01),
+        (3, "loss", 0.1),
+        (4, "loss", "nan"),
+        (5, "loss", "inf"),
+        (6, "loss", "-inf"),
+    ]:
+        result = await post_metrics(
+            client, f"{base}/metrics", metric_body(step, name, value)
+        )
+        assert result.status_code == 201
+
+    catalog = (await client.get(f"{base}/series")).json()
+    by_name = {s["name"]: s["series_id"] for s in catalog["series"]}
+    loss, lr = by_name["loss"], by_name["lr"]
+
+    body = {"series_ids": [lr, loss], "start_step": 3, "end_step": 8}
+    result = await client.post(url, json=body)
+    assert result.status_code == 200, result.text
+
+    data = result.json()
+    assert data["snapshot_id"] == catalog["snapshot_id"]
+    assert data["resolution"] == "raw"
+    empty, curve = data["series"]
+
+    assert empty == {
+        "series_id": lr,
+        "steps": [],
+        "values": [],
+        "ids": [],
+        "nonfinite": [],
+    }
+    assert curve["series_id"] == loss
+    assert curve["steps"] == [3, 3, 4, 5, 6, 8]
+    assert curve["values"] == [0.3, 0.1, None, None, None, 0.8]
+    assert curve["nonfinite"] == [0, 0, 1, 2, 3, 0]
+
+    page = (await client.get(f"{base}/metrics", params={"after_id": 0})).json()
+    assert [p["step"] for p in page] == [8, 3, 12, 3, 4, 5, 6]
+    assert curve["ids"] == [page[i]["id"] for i in [1, 3, 4, 5, 6, 0]]
+
+    zero = await client.post(url, json={**body, "snapshot_id": 0})
+    assert zero.json()["series"][1]["ids"] == []
+
+
+@pytest.mark.anyio
+async def test_history_ownership_and_limits(client, test_session_factory, monkeypatch):
+    from board.db import history
+
+    async def seed():
+        rid = await create_run(test_session_factory)
+        base = f"/api/v1/runs/{rid}"
+        for step in (1, 2, 3):
+            response = await post_metrics(client, f"{base}/metrics", metric_body(step))
+            assert response.status_code == 201
+        catalog = (await client.get(f"{base}/series")).json()
+        return base, catalog["series"][0]["series_id"]
+
+    base, key = await seed()
+    _, foreign = await seed()
+    url = f"{base}/series/history"
+    body = {"series_ids": [key], "start_step": 1, "end_step": 2}
+
+    for cutoff in [None, 0]:
+        for ids in [[foreign], [key, foreign], [2**53 - 1]]:
+            response = await client.post(
+                url, json={**body, "series_ids": ids, "snapshot_id": cutoff}
+            )
+            assert response.status_code == 404
+
+        response = await client.post(
+            f"/api/v1/runs/{uuid4()}/series/history",
+            json={**body, "snapshot_id": cutoff},
+        )
+        assert response.status_code == 404
+
+    future = await client.post(url, json={**body, "snapshot_id": 2**53 - 1})
+    assert future.status_code == 200
+    assert future.json()["snapshot_id"] == 2**53 - 1
+    assert future.json()["series"][0]["steps"] == [1, 2]
+
+    monkeypatch.setattr(history, "MAX_POINTS", 2)
+    assert (await client.post(url, json=body)).status_code == 200
+    oversized = await client.post(url, json={**body, "end_step": 3})
+    assert oversized.status_code == 413
+
+
+@pytest.mark.anyio
+async def test_history_full_batch_and_integer_boundary(
+    client, test_session_factory, monkeypatch
+):
+    from board.db import history
+
+    rid = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{rid}"
+    url = f"{base}/series/history"
+    body = {"series_ids": [1], "start_step": 0, "end_step": 0}
+
+    assert (await client.post(url, json=body)).status_code == 404
+
+    data = {
+        "step": 0,
+        "metrics": [{"name": f"layer_{i}", "value": float(i)} for i in range(32)],
+    }
+    assert (await post_metrics(client, f"{base}/metrics", data)).status_code == 201
+
+    catalog = (await client.get(f"{base}/series")).json()
+    ids = [s["series_id"] for s in reversed(catalog["series"])]
+    response = await client.post(url, json={**body, "series_ids": ids})
+
+    assert response.status_code == 200
+    assert [c["series_id"] for c in response.json()["series"]] == ids
+    assert all(c["steps"] == [0] for c in response.json()["series"])
+
+    for change in [
+        {"series_ids": ids * 2},
+        {"series_ids": ids[:1] * 2},
+        {"end_step": 2**53},
+    ]:
+        assert (await client.post(url, json={**body, **change})).status_code == 422
+
+    async def overflow(session, run_id, request):
+        return 2**53
+
+    monkeypatch.setattr(history, "resolve_history_snapshot", overflow)
+    response = await client.post(url, json={**body, "series_ids": ids})
+    assert response.status_code == 409
+
+
+@pytest.mark.anyio
+async def test_history_concurrent_correction(client, test_session_factory, monkeypatch):
+    from board.db import history
+
+    run_id = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{run_id}"
+    url = f"{base}/series/history"
+
+    assert (
+        await post_metrics(client, f"{base}/metrics", metric_body(9))
+    ).status_code == 201
+
+    catalog = (await client.get(f"{base}/series")).json()
+    body = {
+        "series_ids": [catalog["series"][0]["series_id"]],
+        "start_step": 0,
+        "end_step": 9,
+    }
+
+    original = history.resolve_history_snapshot
+    ready, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause(session, rid, request):
+        snapshot = await original(session, rid, request)
+        ready.set()
+        await resume.wait()
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history, "resolve_history_snapshot", pause)
+
+        async with asyncio.timeout(5), asyncio.TaskGroup() as group:
+            pending = group.create_task(client.post(url, json=body))
+            try:
+                await ready.wait()
+                response = await post_metrics(
+                    client, f"{base}/metrics", metric_body(3, value=0.1)
+                )
+                assert response.status_code == 201
+            finally:
+                resume.set()
+
+    initial = pending.result().json()
+    assert initial["snapshot_id"] == catalog["snapshot_id"]
+    assert initial["series"][0]["steps"] == [9]
+
+    pinned = await client.post(
+        url, json={**body, "snapshot_id": catalog["snapshot_id"]}
+    )
+    assert pinned.json() == initial
+
+    current = (await client.post(url, json=body)).json()
+    assert current["series"][0]["steps"] == [3, 9]
+    assert current["snapshot_id"] > initial["snapshot_id"]
+
+    page = (
+        await client.get(
+            f"{base}/metrics",
+            params={"after_id": initial["snapshot_id"]},
+        )
+    ).json()
+    assert [p["id"] for p in page] == [current["snapshot_id"]]
