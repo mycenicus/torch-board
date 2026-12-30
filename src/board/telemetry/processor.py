@@ -29,6 +29,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from board.api.schemas import MetricFloatResponse, RunResponse
+from board.db.cache import SeriesIdCache
 from board.db.database import AsyncSessionLocal
 from board.db.idempotency import (
     TelemetryReceipt,
@@ -167,6 +168,8 @@ async def process_telemetry_messages(
     messages: Sequence[TelemetryItem],
     session_factory: async_sessionmaker[AsyncSession] = AsyncSessionLocal,
     ws_connection_manager: WebSocketsManager | None = None,
+    *,
+    series_cache: SeriesIdCache | None = None,
 ) -> None:
     """Commit adjacent metric requests together around lifecycle events."""
     pending: list[tuple[TelemetryItem, MetricWrite]] = []
@@ -175,7 +178,9 @@ async def process_telemetry_messages(
     async def flush() -> None:
         nonlocal row_count
         if pending:
-            await _flush_and_publish(session_factory, ws_connection_manager, pending)
+            await _flush_and_publish(
+                session_factory, ws_connection_manager, pending, series_cache
+            )
             pending.clear()
             row_count = 0
 
@@ -249,10 +254,11 @@ async def _flush_and_publish(
     session_factory: async_sessionmaker[AsyncSession],
     sockets: WebSocketsManager | None,
     pending: list[tuple[TelemetryItem, MetricWrite]],
+    series_cache: SeriesIdCache | None = None,
 ) -> None:
     try:
         outcomes, records = await persist_metrics(
-            session_factory, [write for _, write in pending]
+            session_factory, [write for _, write in pending], series_cache=series_cache
         )
     except Exception as exc:
         logger.exception("Failed metric flush containing %d requests", len(pending))
