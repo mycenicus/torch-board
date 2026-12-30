@@ -66,6 +66,8 @@ class Run(TelemetryBase):
 # `nonfinite` codes. SQLite stores NaN as NULL and JSON cannot encode NaN or
 # infinities, so the kind of non-finite value is stored explicitly and `value`
 # is NULL for those rows.
+type NonfiniteCode = Literal[0, 1, 2, 3]
+
 NONFINITE_NONE = 0
 NONFINITE_NAN = 1
 NONFINITE_POS_INF = 2
@@ -114,7 +116,7 @@ class MetricFloat(TelemetryBase):
     series_id:   Mapped[int]          = mapped_column(ForeignKey("metric_series.id"))
     step:        Mapped[int]          = mapped_column(CheckConstraint("step >= 0", name="step_positive"))
     value:       Mapped[float | None] = mapped_column()
-    nonfinite:   Mapped[int]          = mapped_column(SmallInteger, default=NONFINITE_NONE, server_default="0")
+    nonfinite:   Mapped[NonfiniteCode] = mapped_column(SmallInteger, default=NONFINITE_NONE, server_default="0")
     recorded_at: Mapped[datetime]     = mapped_column(TZDateTime, default=utc_now)
 
     series:      Mapped[MetricSeries] = relationship(back_populates="points")
@@ -148,7 +150,7 @@ class MetricCatalog(TelemetryBase):
     latest_id:        Mapped[int]           = mapped_column()
     latest_step:      Mapped[int]           = mapped_column()
     latest_value:     Mapped[float | None]  = mapped_column()
-    latest_nonfinite: Mapped[int]           = mapped_column(SmallInteger)
+    latest_nonfinite: Mapped[NonfiniteCode] = mapped_column(SmallInteger)
     # fmt: on
 
 

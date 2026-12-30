@@ -14,7 +14,7 @@ ChartInt = Annotated[int, Field(strict=True, ge=0, le=MAX_SAFE)]
 
 
 class HistoryRequest(StrictModel):
-    series_ids: list[ChartId] = Field(min_length=1, max_length=32)
+    series_ids: list[ChartId] = Field(min_length=1, max_length=MAX_SERIES)
     start_step: ChartInt
     end_step: ChartInt
     snapshot_id: ChartInt | None = None
