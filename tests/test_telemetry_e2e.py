@@ -2027,3 +2027,259 @@ async def test_history_concurrent_correction(client, test_session_factory, monke
         )
     ).json()
     assert [p["id"] for p in page] == [current["snapshot_id"]]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["m4", "minmax"])
+async def test_reduced_history_overflow_order_corrections_and_binary(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+):
+    import struct
+
+    from board.api.history_binary import MEDIA_TYPE
+    from board.db import history
+
+    rid = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{rid}"
+    url = f"{base}/series/history"
+
+    async def write(step, value, name="loss"):
+        resp = await post_metrics(
+            client, f"{base}/metrics", metric_body(step, name, value)
+        )
+        assert resp.status_code == 201
+
+    for step, value in [
+        (10, 2.0),
+        (11, 99.0),
+        (12, "nan"),
+        (13, -1.0),
+        (14, "inf"),
+        (15, 4.0),
+        (16, "-inf"),
+        (17, 3.0),
+    ]:
+        await write(step, value)
+    await write(20, 1.0, "lr")
+    catalog = (await client.get(f"{base}/series")).json()
+    by_name = {s["name"]: s["series_id"] for s in catalog["series"]}
+    ids = [by_name["lr"], by_name["loss"]]
+    raw = {"series_ids": ids, "start_step": 10, "end_step": 17}
+    body = {
+        **raw,
+        "resolution": method,
+        "points_per_series": 4 if method == "m4" else 2,
+    }
+    await write(11, 0.0)
+    await write(14, 0.5)
+    full = (await client.post(url, json=raw)).json()["series"][1]
+    assert full["steps"] == [10, 11, 11, 12, 13, 14, 14, 15, 16, 17]
+    monkeypatch.setattr(history, "MAX_POINTS", 2)
+    assert (await client.post(url, json=raw)).status_code == 413
+    assert (await client.post(url + "?encoding=f64", json=raw)).status_code == 422
+    assert (
+        await client.post(url, json={**body, "series_ids": [max(ids) + 1]})
+    ).status_code == 404
+    assert (
+        await client.post(url, json={**body, "points_per_series": 1})
+    ).status_code == 422
+
+    pinned = await client.post(
+        url, json={**body, "snapshot_id": catalog["snapshot_id"]}
+    )
+    assert pinned.status_code == 200, pinned.text
+    old = pinned.json()["series"][1]
+    assert old["steps"] == ([10, 11, 13, 17] if method == "m4" else [11, 13])
+    assert [a["kind"] for a in old["anomalies"]] == [1, 2, 3]
+    current = (await client.post(url, json=body)).json()
+    assert current["resolution"] == method
+    assert current["bucket_width"] == 8
+    empty, col = current["series"]
+    assert empty["series_id"] == ids[0] and not empty["ids"]
+    assert col["series_id"] == ids[1]
+    picks = [0, 4, 7, 9] if method == "m4" else [4, 7]
+    assert col["steps"] == [full["steps"][i] for i in picks]
+    assert col["ids"] == [full["ids"][i] for i in picks]
+    assert col["values"] == [full["values"][i] for i in picks]
+    assert col["break_before"] == (
+        [False, True, False, True] if method == "m4" else [False, False]
+    )
+    assert [a["kind"] for a in col["anomalies"]] == [1, 3]
+    blank = await client.post(url, json={**body, "snapshot_id": 0})
+    assert all(s["steps"] == [] for s in blank.json()["series"])
+
+    binary = await client.post(url + "?encoding=f64", json=body)
+    assert binary.headers["content-type"] == MEDIA_TYPE
+    buf = binary.content
+    tag, size = struct.unpack_from("<4sI", buf)
+    assert tag == b"TBH1"
+    decoded = json.loads(buf[8 : 8 + size])
+    offset = 8 + ((size + 7) // 8) * 8
+    for series in decoded["series"]:
+        n = len(series["ids"])
+        for key in ("steps", "values"):
+            series[key] = list(struct.unpack_from(f"<{n}d", buf, offset))
+            offset += n * 8
+    assert offset == len(buf)
+    assert decoded == current
+
+
+@pytest.mark.anyio
+async def test_history_driver_streams_all_rows_in_order_and_propagates_errors(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from threading import get_ident
+
+    from board.db import history, reducer
+
+    rid = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{rid}"
+    for step in [1, 3, 1, 2, 4]:
+        assert (
+            await post_metrics(client, f"{base}/metrics", metric_body(step))
+        ).status_code == 201
+    catalog = (await client.get(f"{base}/series")).json()
+    key = catalog["series"][0]["series_id"]
+    url = f"{base}/series/history"
+    body = {
+        "series_ids": [key],
+        "start_step": 1,
+        "end_step": 4,
+        "resolution": "m4",
+        "points_per_series": 4,
+    }
+    main_thread = get_ident()
+    events = []
+
+    class Probe:
+        def __init__(self, *args):
+            pass
+
+        def feed_chunk(self, rows):
+            assert get_ident() != main_thread
+            assert all(type(row) is tuple for row in rows)
+            events.append([row[1] for row in rows])
+
+        def finish(self):
+            assert get_ident() != main_thread
+            events.append("finish")
+            return {}
+
+    original = history.stream_reduce_history
+
+    async def small(stmt, body, session):
+        return await original(stmt, body, session, batch_size=1)
+
+    monkeypatch.setattr(history, "stream_reduce_history", small)
+    monkeypatch.setattr(reducer, "Reducer", Probe)
+    monkeypatch.setattr(history, "MAX_POINTS", 1)
+    response = await client.post(url, json=body)
+    assert response.status_code == 200
+    assert events == [[1], [1], [2], [3], [4], "finish"]
+
+    class Broken(Probe):
+        def feed_chunk(self, rows):
+            raise RuntimeError("broken bucket")
+
+    monkeypatch.setattr(reducer, "Reducer", Broken)
+    events.clear()
+    with pytest.raises(RuntimeError, match="broken bucket"):
+        await client.post(url, json=body)
+    assert not events
+    assert (await client.get(f"{base}/series")).status_code == 200
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("method", ["m4", "minmax"])
+async def test_recovered_dirty_buckets_match_a_fresh_reduction(
+    client: AsyncClient,
+    test_session_factory: async_sessionmaker[AsyncSession],
+    method: str,
+):
+    """A pinned chart plus corrections must agree with a new read at the same cutoff."""
+    run_id = await create_run(test_session_factory)
+    base = f"/api/v1/runs/{run_id}"
+    url = f"{base}/series/history"
+
+    async def write(step, value):
+        result = await post_metrics(
+            client, f"{base}/metrics", metric_body(step, value=value)
+        )
+        assert result.status_code == 201
+
+    for step, value in [
+        (0, 1.0),
+        (2, 8.0),
+        (3, 7.0),
+        (4, -2.0),
+        (7, 1.0),
+        (9, 2.0),
+        (17, 3.0),
+    ]:
+        await write(step, value)
+    catalog = (await client.get(f"{base}/series")).json()
+    cursor = catalog["snapshot_id"]
+    series_id = catalog["series"][0]["series_id"]
+    picks = 4 if method == "m4" else 2
+    body = {
+        "series_ids": [series_id],
+        "start_step": 0,
+        "end_step": 23,
+        "resolution": method,
+        "points_per_series": 3 * picks,
+    }
+
+    async def read(**overrides):
+        resp = await client.post(url, json={**body, **overrides})
+        assert resp.status_code == 200, resp.text
+        return resp.json()["series"][0]
+
+    original = await read(snapshot_id=cursor)
+    for step, value in [
+        (2, -3.0),
+        (2, 0.0),
+        (8, "nan"),
+        (10, 42.0),
+        (17, "-inf"),
+        (27, 15.0),
+    ]:
+        await write(step, value)
+    cutoff = (await client.get(f"{base}/series")).json()["snapshot_id"]
+    assert await read(snapshot_id=cursor) == original
+
+    dirty = set()
+    while cursor < cutoff:
+        page = (
+            await client.get(f"{base}/metrics", params={"after_id": cursor, "limit": 2})
+        ).json()
+        assert page
+        for point in page:
+            if point["step"] <= 23:
+                dirty.add(point["step"] // 8)
+            cursor = point["id"]
+    assert dirty == {0, 1, 2}
+
+    rebuilt = []
+    anomalies = []
+    for bucket in sorted(dirty):
+        window = await read(
+            start_step=8 * bucket,
+            end_step=8 * bucket + 7,
+            points_per_series=picks,
+            snapshot_id=cutoff,
+        )
+        rebuilt.extend(
+            zip(window["steps"], window["ids"], window["values"], strict=True)
+        )
+        anomalies.extend({**a, "bucket": bucket} for a in window["anomalies"])
+    full = await read(snapshot_id=cutoff)
+    assert rebuilt == list(zip(full["steps"], full["ids"], full["values"], strict=True))
+    assert anomalies == full["anomalies"]
+    assert 7.0 in full["values"] and 8.0 not in full["values"]
+    first_after_gap = next(i for i, step in enumerate(full["steps"]) if step > 8)
+    assert full["break_before"][first_after_gap]
