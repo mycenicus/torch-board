@@ -342,7 +342,34 @@ describe("useLiveRunMetrics", () => {
     expect(setData).toHaveBeenCalledTimes(1);
   });
 
-  it("flushes a committed prefix if the final message is delayed", async () => {
+  it("batches rapid final frames and flushes immediately again after an idle interval", async () => {
+    const { queryClient, result } = renderLiveHook();
+    const socket = MockWebSocket.instances[0];
+    act(() => socket.open());
+    await waitFor(() => expect(result.current).toBe("live"));
+    vi.useFakeTimers();
+    const setData = vi.spyOn(queryClient, "setQueryData");
+
+    act(() => socket.sendMessage(frame([metric(1)], true)));
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1)]);
+    act(() => {
+      socket.sendMessage(frame([metric(2)], true));
+      vi.advanceTimersByTime(LIVE_METRIC_BATCH_MS - 1);
+      socket.sendMessage(frame([metric(3)], true));
+    });
+    expect(setData).toHaveBeenCalledTimes(1);
+
+    act(() => vi.advanceTimersByTime(1));
+    expect(setData).toHaveBeenCalledTimes(2);
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(1), metric(2), metric(3)]);
+
+    act(() => vi.advanceTimersByTime(LIVE_METRIC_BATCH_MS));
+    act(() => socket.sendMessage(frame([metric(4)], true)));
+    expect(setData).toHaveBeenCalledTimes(3);
+    expect(queryClient.getQueryData(metricsKey)).toHaveLength(4);
+  });
+
+  it("flushes a committed prefix and throttles the delayed final frame", async () => {
     const { queryClient, result } = renderLiveHook();
     const socket = MockWebSocket.instances[0];
 
@@ -355,6 +382,8 @@ describe("useLiveRunMetrics", () => {
     expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2)]);
 
     act(() => socket.sendMessage(frame([metric(5)], true)));
+    expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2)]);
+    act(() => vi.advanceTimersByTime(LIVE_METRIC_BATCH_MS));
     expect(queryClient.getQueryData(metricsKey)).toEqual([metric(2), metric(5)]);
   });
 

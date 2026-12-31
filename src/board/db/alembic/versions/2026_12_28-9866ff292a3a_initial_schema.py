@@ -87,6 +87,7 @@ def upgrade() -> None:
         ),
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("run_id", "name", name="uq_metric_series_run_name"),
+        sa.CheckConstraint("length(name) > 0", name="name_not_empty")
     )
     op.create_table(
         "metric",
@@ -100,6 +101,7 @@ def upgrade() -> None:
             "(nonfinite = 0 AND value IS NOT NULL) OR (nonfinite IN (1, 2, 3) AND value IS NULL)",
             name="value_matches_nonfinite",
         ),
+        sa.CheckConstraint("step >= 0", name="step_positive"),
         sa.ForeignKeyConstraint(
             ["series_id"],
             ["metric_series.id"],
