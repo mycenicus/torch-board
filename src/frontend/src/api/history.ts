@@ -144,6 +144,7 @@ export async function getReducedHistory(
   const result = decodeHistory(await response.arrayBuffer());
   if (
     result.run_id !== runId ||
+    result.run_id.toLowerCase() !== runId.toLowerCase() ||
     result.resolution !== body.resolution ||
     result.start_step !== body.start_step ||
     result.end_step !== body.end_step ||

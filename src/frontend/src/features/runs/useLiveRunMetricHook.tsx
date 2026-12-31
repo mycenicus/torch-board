@@ -53,6 +53,8 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
       pendingLive = [];
     }
 
+    let lastFlushAt = Number.NEGATIVE_INFINITY;
+
     function flushPendingLive() {
       if (flushTimer) {
         clearTimeout(flushTimer);
@@ -63,13 +65,14 @@ export function useLiveRunMetrics(run_id: UUID4 | undefined, enabled: boolean): 
 
       const batch = pendingLive;
       pendingLive = [];
+      lastFlushAt = performance.now();
       mergeBatch(batch);
     }
 
     function queueLiveMetric(points: readonly MetricFloat[], last: boolean) {
       pendingLive.push(...points);
 
-      if (last) {
+      if (last && performance.now() - lastFlushAt >= LIVE_METRIC_BATCH_MS) {
         flushPendingLive();
         return;
       }

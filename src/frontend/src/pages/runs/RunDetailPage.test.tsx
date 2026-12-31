@@ -327,11 +327,12 @@ describe("run detail route", () => {
           run_id: runId,
           metrics: [finalMetric],
           through_id: finalMetric.id,
-          last: true,
+          last: false,
         }),
       );
     });
 
+    expect(queryClient.getQueryData(cacheKey)).toEqual([initialMetric]);
     runResponse = jsonResponse({ ...run, status: "completed" });
     await act(async () => {
       await queryClient.refetchQueries({ queryKey: ["runs", runId], exact: true });
