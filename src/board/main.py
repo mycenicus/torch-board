@@ -4,7 +4,7 @@ import logging
 from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from functools import partial
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import (
@@ -25,7 +25,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from board.api.history import HistoryRequest, RunHistory
+from board.api.history import HistoryRequest, ReducedHistory, RunHistory
+from board.api.history_binary import MEDIA_TYPE, encode_history
 from board.api.schemas import (
     ExperimentRequest,
     ExperimentResponse,
@@ -408,10 +409,23 @@ async def get_run_series(run_id: UUID, session: SessionDep) -> RunSeriesCatalog:
     return catalog
 
 
-@app.post("/api/v1/runs/{run_id}/series/history", response_model=RunHistory)
+@app.post(
+    "/api/v1/runs/{run_id}/series/history",
+    response_model=RunHistory | ReducedHistory,
+    responses={
+        200: {
+            "content": {MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}
+        }
+    },
+)
 async def get_run_series_history(
-    run_id: UUID, body: HistoryRequest, session: SessionDep
-) -> RunHistory:
+    run_id: UUID,
+    body: HistoryRequest,
+    session: SessionDep,
+    encoding: Literal["json", "f64"] = "json",
+) -> RunHistory | ReducedHistory | Response:
+    if encoding == "f64" and body.resolution == "raw":
+        raise HTTPException(422, "Float64 columns require M4 or MinMax")
     try:
         result = await history.read_history(session, run_id, body)
     except history.WindowTooLarge as exc:
@@ -426,6 +440,8 @@ async def get_run_series_history(
 
     if result is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Run or series not found")
+    if encoding == "f64" and isinstance(result, ReducedHistory):
+        return Response(content=encode_history(result), media_type=MEDIA_TYPE)
     return result
 
 
